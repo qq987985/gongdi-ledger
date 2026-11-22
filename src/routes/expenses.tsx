@@ -350,7 +350,9 @@ function ExpensesPage() {
                         </Button>
                       </td>
                       <td className="py-2 px-3 tabular-nums text-muted">{(pager.page - 1) * pager.size + i + 1}</td>
-                      <td className="py-2 px-3 font-medium">{e.name}</td>
+                      <td className="py-2 px-3 font-medium">
+                        <span className="block w-40 truncate md:w-48" title={e.name}>{e.name}</span>
+                      </td>
                       <td className="py-2 px-3">{e.period || e.date}</td>
                       <td className="py-2 px-3 text-right tabular-nums font-medium">{money(e.amount)}</td>
                       <td className="py-2 px-3">{e.claimant || "—"}</td>
