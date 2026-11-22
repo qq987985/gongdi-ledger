@@ -39,7 +39,7 @@ export function queryAvailableDates(args: {
     if (!last || to > last) last = to;
   };
   for (const row of args.attendance) {
-    if (names.has(nameKey(row.name)) && hasContent(row)) include(ymd(row.year, row.month, 1), ymd(row.year, row.month, daysInMonth(row.year, row.month)));
+    if (names.has(nameKey(row.name)) && hasAttendanceRecord(row)) include(ymd(row.year, row.month, 1), ymd(row.year, row.month, daysInMonth(row.year, row.month)));
   }
   if (args.content === "wage") for (const row of args.payments) {
     if (!isPaid(row) || (!names.has(ownerKey(row)) && !names.has(receiverOf(row)))) continue;

@@ -1,6 +1,5 @@
 /**
- * 版本检查：本地版本、GitHub 远端版本竞速、镜像内版本读取、拉取候选排序。
- * 从 update.server.ts 原样搬出，行为不变。
+ * 本地版本、Windows Release、Docker 远端版本与镜像内版本读取。
  */
 import { readVersionText } from "../nas-fs.server";
 import { access } from "node:fs/promises";
@@ -9,6 +8,7 @@ import { DEFAULT_IMAGE, REPO, SOCK } from "./consts";
 import { dockerReq, uniqueImages } from "./docker";
 
 let cache: { at: number; data: RemoteInfo | null } = { at: 0, data: null };
+let windowsCache: { at: number; data: WindowsRelease } | undefined;
 
 export function portableHome(): string {
   const h = process.env.GONGDI_HOME?.trim();
@@ -59,6 +59,10 @@ function ghHeaders(extra: Record<string, string> = {}): Record<string, string> {
   return h;
 }
 
+function isGithubApi(url: string): boolean {
+  return new URL(url).hostname === "api.github.com";
+}
+
 /** 有没有挂载 docker.sock（有才能重建容器 / 清理镜像） */
 export async function hasDockerSock(): Promise<boolean> {
   try {
@@ -102,6 +106,59 @@ interface RemoteInfo {
   page?: string;
 }
 
+interface WindowsRelease extends RemoteInfo {
+  url: string;
+  name: string;
+  size: number;
+}
+
+function windowsRelease(data: unknown): WindowsRelease | null {
+  if (!data || typeof data !== "object") return null;
+  const { tag_name: tag, draft, prerelease, assets, body } = data as Record<string, unknown>;
+  if (typeof tag !== "string" || draft || prerelease || !Array.isArray(assets)) return null;
+  const remote = /^(?:win-)?v?(\d+\.\d+\.\d+)$/i.exec(tag)?.[1];
+  if (!remote) return null;
+  const page = `https://github.com/${REPO}/releases/tag/${encodeURIComponent(tag)}`;
+  for (const raw of assets) {
+    if (!raw || typeof raw !== "object") continue;
+    const { name, size, browser_download_url: download, state } = raw as Record<string, unknown>;
+    if (typeof name !== "string" || !/^[\w.-]*windows[\w.-]*\.zip$/i.test(name) ||
+      typeof size !== "number" || !Number.isSafeInteger(size) || size <= 0 || state !== "uploaded" ||
+      typeof download !== "string") continue;
+    const url = `https://github.com/${REPO}/releases/download/${encodeURIComponent(tag)}/${encodeURIComponent(name)}`;
+    if (download !== url) continue;
+    return { remote, url, name, size, page, notes: typeof body === "string" ? body : "" };
+  }
+  return null;
+}
+
+/** Windows 的版本与附件必须来自同一条发布；main 的 VERSION.txt 属于 Docker 渠道。 */
+async function fetchWindowsRelease(fresh: boolean): Promise<{ data: RemoteInfo; available: boolean }> {
+  if (!fresh && windowsCache && Date.now() - windowsCache.at < 2 * 60 * 1000)
+    return { data: windowsCache.data, available: true };
+  const endpoint = `https://api.github.com/repos/${REPO}/releases?per_page=100`;
+  const empty = { remote: "", page: `https://github.com/${REPO}/releases` };
+  for (const url of [endpoint, `https://gh-proxy.com/${endpoint}`, `https://ghfast.top/${endpoint}`]) {
+    try {
+      // GitHub 凭据只交给官方 API；镜像读取公开 Release。
+      const response = await fetchWithTimeout(url, url === endpoint ? ghHeaders() : {});
+      if (!response.ok) continue;
+      const list: unknown = await response.json();
+      if (!Array.isArray(list)) continue;
+      let latest: WindowsRelease | null = null;
+      for (const release of list) {
+        const hit = windowsRelease(release);
+        if (hit && (!latest || isNewerVersion(hit.remote, latest.remote))) latest = hit;
+      }
+      windowsCache = latest ? { at: Date.now(), data: latest } : undefined;
+      return { data: latest || empty, available: true };
+    } catch {
+      // 换一个 Release 源；镜像必须返回同样的版本与附件关联。
+    }
+  }
+  return { data: empty, available: false };
+}
+
 async function versionFromResponse(res: Response): Promise<RemoteInfo> {
   if (!res.ok) throw new Error(String(res.status));
   const text = await res.text();
@@ -119,21 +176,6 @@ async function versionFromResponse(res: Response): Promise<RemoteInfo> {
       if (tag)
         return {
           remote: tag,
-          url:
-            (
-              (data.assets || []).find((a: any) => /windows/i.test(a.name) && a.name.endsWith(".zip")) ||
-              (data.assets || []).find((a: any) => a.name.endsWith(".zip"))
-            )?.browser_download_url || "",
-          name:
-            (
-              (data.assets || []).find((a: any) => /windows/i.test(a.name) && a.name.endsWith(".zip")) ||
-              (data.assets || []).find((a: any) => a.name.endsWith(".zip"))
-            )?.name || "",
-          size:
-            (
-              (data.assets || []).find((a: any) => /windows/i.test(a.name) && a.name.endsWith(".zip")) ||
-              (data.assets || []).find((a: any) => a.name.endsWith(".zip"))
-            )?.size || 0,
           notes: data.body || "",
           page: data.html_url || "",
         };
@@ -166,13 +208,10 @@ async function raceSources(urls: string[], headersFor: (url: string) => Record<s
                 ...best,
                 ...hit,
                 remote: pickNewer(best.remote, hit.remote),
-                url: hit.url || best.url,
-                name: hit.name || best.name,
-                size: hit.size || best.size,
                 notes: hit.notes || best.notes,
                 page: hit.page || best.page,
               }
-            : { url: "", name: "", size: 0, notes: "", page: "", ...hit };
+            : { notes: "", page: "", ...hit };
           setTimeout(finish, 500);
         })
         .catch(() => {})
@@ -200,7 +239,7 @@ export async function latestCommitShort(): Promise<string> {
   ];
   for (const u of urls) {
     try {
-      const res = await fetchWithTimeout(u, u.includes("api.github.com") ? ghHeaders() : { "User-Agent": "gongdi-ledger" });
+      const res = await fetchWithTimeout(u, isGithubApi(u) ? ghHeaders() : {});
       if (!res.ok) continue;
       const j = (await res.json()) as { sha?: string };
       const sha = String(j?.sha || "").replace(/[^0-9a-f]/gi, "").slice(0, 7);
@@ -217,7 +256,7 @@ export async function latestCommitShort(): Promise<string> {
 
 async function fetchGithub(fresh = false): Promise<RemoteInfo> {
   if (!fresh && cache.data && cache.data.remote && Date.now() - cache.at < 2 * 60 * 1000) return cache.data;
-  const out: Required<RemoteInfo> = { remote: "", url: "", name: "", size: 0, notes: "", page: "" };
+  const out: RemoteInfo = { remote: "", notes: "", page: "" };
   const versionUrls = [
     `https://api.github.com/repos/${REPO}/contents/VERSION.txt`,
     `https://raw.githubusercontent.com/${REPO}/main/VERSION.txt`,
@@ -234,10 +273,9 @@ async function fetchGithub(fresh = false): Promise<RemoteInfo> {
     `https://ghfast.top/https://api.github.com/repos/${REPO}/releases/latest`,
   ];
   const headersFor = (url: string): Record<string, string> => {
-    if (url.includes("api.github.com") && url.includes("/contents/"))
+    if (isGithubApi(url) && url.includes("/contents/"))
       return ghHeaders({ Accept: "application/vnd.github.raw" });
-    if (url.includes("api.github.com")) return ghHeaders();
-    return { "User-Agent": "gongdi-ledger" };
+    return isGithubApi(url) ? ghHeaders() : {};
   };
   const [fromFile, fromRelease] = await Promise.all([
     raceSources(versionUrls, headersFor),
@@ -246,15 +284,8 @@ async function fetchGithub(fresh = false): Promise<RemoteInfo> {
   for (const hit of [fromRelease, fromFile]) {
     if (!hit) continue;
     out.remote = pickNewer(out.remote, hit.remote);
-    if (hit.url) out.url = hit.url;
-    if (hit.name) out.name = hit.name;
-    if (hit.size) out.size = hit.size;
     if (hit.notes) out.notes = hit.notes;
     if (hit.page) out.page = hit.page;
-  }
-  if (out.remote && !out.url) {
-    out.url = `https://github.com/${REPO}/releases/latest/download/gongdi-windows.zip`;
-    out.name = out.name || "gongdi-windows.zip";
   }
   if (!out.page) out.page = `https://github.com/${REPO}/releases/latest`;
   if (out.remote) cache = { at: Date.now(), data: out };
@@ -355,7 +386,8 @@ export async function checkUpdate(fresh = false): Promise<UpdateInfo> {
   const local = await localVersion();
   const portable = isPortable();
   const docker = await hasDockerSock();
-  const latest = await fetchGithub(fresh);
+  const windows = portable ? await fetchWindowsRelease(fresh) : null;
+  const latest = windows ? windows.data : await fetchGithub(fresh);
   const remote = latest.remote || "";
   const newer = remote ? isNewerVersion(remote, local) : false;
   let mode: UpdateInfo["mode"] = "manual";
@@ -364,12 +396,12 @@ export async function checkUpdate(fresh = false): Promise<UpdateInfo> {
   const canApply = newer && ((mode === "windows" && Boolean(latest.url)) || mode === "docker");
   let error = "";
   let hint = "";
-  if (!remote)
+  if (windows && !remote) {
+    if (windows.available) hint = "GitHub Releases 暂无已发布的 Windows 安装包。";
+    else error = "暂时无法读取 GitHub 的 Windows 发布，请稍后重新检查。";
+  } else if (!remote)
     error = "暂时连不上 GitHub。仓库已经公开的话，多半是飞牛访问 GitHub 被拦了，点「检查更新」再试一次。";
-  else if (mode === "windows" && newer && !latest.url) {
-    error = "";
-    hint = "GitHub 已有新版本，Windows 安装包还在打包，稍后再点更新";
-  } else if (mode === "manual" && newer)
+  else if (mode === "manual" && newer)
     hint = "飞牛请先运行一次「一键拉取」，这次会打开自动更新。以后 GitHub 出新版就能在软件里点更新。";
   return {
     portable,

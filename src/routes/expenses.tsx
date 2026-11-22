@@ -6,7 +6,7 @@ import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
 import { WideTable, usePager } from "~/components/wide-table";
-import { Need, ReadonlyNotice, useCanSave } from "~/components/can";
+import { Need, ReadonlyNotice, useCan, useCanSave } from "~/components/can";
 import { ExpenseImport, TplLink } from "~/components/excel-import";
 import { DocActions } from "~/components/doc-actions";
 import { ExpensePayoutEditor } from "~/components/expense-payout-editor";
@@ -14,6 +14,7 @@ import { ExpensePayoutList } from "~/components/expense-payout-list";
 import { useExpensePayout } from "~/components/use-expense-payout";
 import { expensePayoutBatches } from "~/lib/expense-payout";
 import { ledgerContextSnapshot } from "~/lib/nas-sync";
+import { withLedgerUndo } from "~/lib/ledger-undo";
 import { ExpenseEditor } from "~/components/expense-editor";
 import { useApp } from "~/lib/store";
 import { money, formatCardNo, confirmBatchDelete, toggleSel, uid } from "~/lib/utils";
@@ -77,6 +78,7 @@ function Mini({ label, value, hint }: { label: string; value: number; hint?: str
   );
 }
 function ExpensesPage() {
+  const { payoutBatch } = Route.useSearch();
   const { year, expenses, upsertExpense, removeExpenses, people } = useApp();
   const list = expenses || [];
   const names = uniqueNames(people, list);
@@ -91,6 +93,7 @@ function ExpensesPage() {
   const [editingContext, setEditingContext] = React.useState<string | null>(null);
   const [editingKey, setEditingKey] = React.useState("");
   const editingKeyRef = React.useRef("");
+  const openedPayoutLink = React.useRef<string | undefined>(undefined);
   const clearSelection = React.useCallback(() => setSelected([]), []);
   const payout = useExpensePayout(clearSelection);
   React.useEffect(() => {
@@ -104,7 +107,24 @@ function ExpensesPage() {
     setEditingContext(scope); setCreating(isNew); setEditing(row);
   }
   // 只读账号：新增/编辑/保存/删除/批量挂账入口一律拦（A 组报告第 17 项同源）
+  const canViewExpense = useCan("expenses.view");
   const canEditExpense = useCanSave("expenses.edit");
+  const canDeleteExpense = useCanSave("expenses.delete");
+  React.useEffect(() => {
+    if (!payoutBatch) {
+      openedPayoutLink.current = undefined;
+      return;
+    }
+    if (!canViewExpense || payout.context === null || payout.busy || openedPayoutLink.current === payoutBatch) return;
+    openedPayoutLink.current = payoutBatch;
+    setView("batches");
+    setScope("all");
+    setQ("");
+    setStatus("all");
+    setClaimant(ALL_BUCKETS);
+    setSelected([]);
+    payout.open([], payoutBatch);
+  }, [payoutBatch, canViewExpense, payout]);
   const [printStatus, setPrintStatus] = React.useState("未报销");
   const [printVoucher, setPrintVoucher] = React.useState(false);
   const [printSingle, setPrintSingle] = React.useState<any | null>(null);
@@ -121,27 +141,32 @@ function ExpensesPage() {
     [list, scope, year, status, q],
   );
   const allChecked = pageRows.length > 0 && pageRows.every((e: any) => selected.includes(e.id));
-  const picked = shown.filter((e: any) => selected.includes(e.id));
-  const sumRows = picked.length ? picked : shown;
-  const totals = expenseTotals(sumRows);
-  const sumTip = picked.length ? `已选 ${picked.length} 笔` : `本表 ${shown.length} 笔`;
+  const totals = expenseTotals(shown);
   const printRows = React.useMemo(
     () => expensePrintRows({ list, selected, shown, printStatus }),
     [list, selected, shown, printStatus],
   );
-  const batchRows = list.filter((e: any) => selected.includes(e.id));
+  const selectedIds = new Set(selected);
+  const batchRows = list.filter((row) => selectedIds.has(row.id));
   const batchTotal = expenseTotals(batchRows).amount;
   const shownIds = new Set(shown.map((row) => row.id));
+  const hiddenSelected = batchRows.filter((row) => !shownIds.has(row.id)).length;
   const batches = React.useMemo(() => expensePayoutBatches(list), [list]);
   const visibleBatches = batches.filter((batch) => batch.rows.some((row) => shownIds.has(row.id)));
   const pending = shown.filter((row) => row.status === "未报销" && !row.payoutId);
   function del(ids: string[]) {
-    if (!ids.length) return;
+    const targets = list.filter((row) => ids.includes(row.id));
+    if (!targets.length) return;
     if (blockedWrite("expenses.delete", permLabel("expenses.delete"))) return;
-    if (!confirmBatchDelete("报销", ids.length, "会同时去掉这些报销记录。凭证文件还在目录里，可到「影像资料」里清。")) return;
-    removeExpenses(ids);
-    setSelected((s) => s.filter((id) => !ids.includes(id)));
-    if (editing && ids.includes(editing.id)) {
+    const hidden = targets.filter((row) => !shownIds.has(row.id)).length;
+    const amount = money(expenseTotals(targets).amount);
+    const scopeNote = hidden ? `其中 ${hidden} 笔在当前筛选范围外，也会删除。\n` : "";
+    if (!confirmBatchDelete("报销", targets.length, `${scopeNote}合计 ¥${amount}。凭证原文件会保留。`, true)) return;
+    const targetIds = new Set(targets.map((row) => row.id));
+    withLedgerUndo("删除报销", ["expenses"], () => removeExpenses([...targetIds]), "expenses.delete", "报销");
+    setSelected((current) => current.filter((id) => !targetIds.has(id)));
+    if (editing && targetIds.has(editing.id)) {
+      editingKeyRef.current = "";
       setEditing(null);
       setCreating(false);
     }
@@ -211,19 +236,19 @@ function ExpensesPage() {
                 </option>
               ))}
             </select>
-            <Input className="max-w-xs" value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索项目 / 报销人 / 收款人 / 账户" />
-            {selected.length ? (
+            <Input aria-label="搜索报销" className="max-w-xs" value={q} onChange={(e) => setQ(e.target.value)} placeholder="搜索项目 / 报销人 / 收款人 / 账户" />
+            {batchRows.length && canDeleteExpense ? (
               <Button variant="danger" size="sm" type="button" onClick={() => del(selected)}>
-                删除所选（{selected.length}）
+                删除所选（{batchRows.length}）
               </Button>
             ) : null}
-            <span className="ml-auto text-sm text-muted">
-              {shown.length} 笔 · 合计 ¥{money(totals.amount)} · 未报销 ¥{money(totals.open)} · 已报销 ¥{money(totals.done)}
+            <span aria-label="当前筛选报销明细汇总" className="ml-auto text-sm text-muted">
+              筛选结果 {totals.count} 笔 · 合计 ¥{money(totals.amount)} · 未报销 ¥{money(totals.open)} · 已报销 ¥{money(totals.done)}
               {totals.missing + totals.missPay ? ` · 缺凭证 ${totals.missing + totals.missPay}` : ""}
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <select className="field-select w-auto" value={printStatus} onChange={(e) => setPrintStatus(e.target.value)}>
+            <select aria-label="打印报销状态" className="field-select w-auto" value={printStatus} onChange={(e) => setPrintStatus(e.target.value)}>
               <option value="未报销">打印未报销</option>
               <option value="已报销">打印已报销</option>
               <option value="all">打印全部</option>
@@ -242,7 +267,7 @@ function ExpensesPage() {
             <span className="text-xs text-muted">选择当前筛选下全部未报销、未分批的费用，可跨页办理。</span>
           </div> : null}
           {selected.length && view === "details" ? <section aria-label="报销选择操作" className="fixed inset-x-3 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-surface p-3 shadow-panel md:sticky md:inset-x-auto md:bottom-auto md:top-3">
-            <div><p className="text-sm font-semibold">已选 {batchRows.length} 笔 · ¥{money(batchTotal)}</p>{batchRows.some((row) => !shownIds.has(row.id)) ? <p className="mt-1 text-xs text-warn">包含当前筛选外的已选明细，办理前请核对完整清单。</p> : null}</div>
+            <div><p className="text-sm font-semibold">已选 {batchRows.length} 笔 · ¥{money(batchTotal)}</p>{hiddenSelected > 0 ? <p className="mt-1 text-xs text-warn">其中 {hiddenSelected} 笔在当前筛选范围外。</p> : null}</div>
             <div className="flex flex-wrap gap-2"><Button type="button" variant="ghost" size="sm" disabled={payout.busy} onClick={() => setSelected([])}>清空选择</Button><Button type="button" size="sm" disabled={!canEditExpense || payout.busy || payout.context === null} onClick={() => payout.open(selected)}>办理所选（{batchRows.length}笔）</Button></div>
           </section> : null}
           {payout.session ? <ExpensePayoutEditor key={payout.session.key} session={payout.session} canEdit={canEditExpense} busy={payout.busy} onClose={payout.close} onSave={payout.save} onDissolve={payout.dissolve} /> : null}
@@ -269,7 +294,7 @@ function ExpensesPage() {
                 toast.success("报销已在本机保存，正在同步");
                 return true;
               }}
-              onDelete={() => del([editing.id])}
+              onDelete={canDeleteExpense ? () => del([editing.id]) : undefined}
               onPrintSingle={(row: any) => {
                 setPrintSingle(row);
                 setTimeout(() => {
@@ -297,7 +322,7 @@ function ExpensesPage() {
                   </th>
                   <th className="py-2 px-3">操作</th>
                   <th className="py-2 px-3">序号</th>
-                  <th className="py-2 px-3">项目</th>
+                  <th data-col-lock="true" className="py-2 px-3 after:hidden">项目</th>
                   <th className="py-2 px-3">购买时间</th>
                   <th className="py-2 px-3">金额</th>
                   <th className="py-2 px-3">报销人</th>
@@ -402,7 +427,7 @@ function ExpensesPage() {
                 <tfoot>
                   <tr className="border-t-2 border-ink bg-bg-elevated text-sm font-medium">
                     <td className="py-2 px-3" colSpan={5}>
-                      合计（{sumTip}）
+                      筛选合计（{totals.count} 笔）
                     </td>
                     <td className="py-2 px-3 text-right tabular-nums">{money(totals.amount)}</td>
                     <td className="py-2 px-3 text-xs font-normal text-muted" colSpan={5}>
@@ -492,5 +517,7 @@ function ExpenseSheets({ rows, showVoucher }: { rows: any[]; showVoucher?: boole
 }
 
 export const Route = createFileRoute("/expenses")({
+  validateSearch: (search: Record<string, unknown>): { payoutBatch?: string } =>
+    typeof search.payoutBatch === "string" && search.payoutBatch.trim() ? { payoutBatch: search.payoutBatch } : {},
   component: ExpensesPage,
 });

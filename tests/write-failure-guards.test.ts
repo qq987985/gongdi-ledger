@@ -121,7 +121,7 @@ test("B2：401（会话失效）必须单独文案，不许写成「请检查网
   const seg = push.slice(i401, i401 + 400);
   assert.match(seg, /登录已失效/, "401 的文案必须是「登录已失效，请重新登录」，不是「请检查网络」");
   // 成功路径必须清状态（dirty / 未同步横幅）
-  assert.match(sync, /function syncOk\(\)/, "必须有 syncOk()：成功时清 dirty + 未同步状态");
+  assert.match(sync, /function syncOk\(edit = localEdit\)[\s\S]*?if \(edit !== localEdit\) return;[\s\S]*?dirty = false/, "只有确认最新编辑的保存才能清除 dirty");
   assert.match(sync, /setSyncIdle\(\)/, "成功后要清「未同步」状态");
   assert.match(sync, /setSyncFailed\(/, "失败要写进「未同步」状态（顶部横幅）");
   // 持久失败只弹一次 toast，靠横幅持续显示

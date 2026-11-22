@@ -4,7 +4,7 @@ import { renameFile, setDoc, uniqueBase } from "./doc-actions";
 import { payoutBase } from "./expense-bits";
 import { blockedWrite } from "~/lib/readonly";
 import { flushPendingLedger, ledgerContextSnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
-import { expenseBatchMatches, expensePayoutBatches, planDissolveExpensePayout, planExpensePayout, type ExpensePayoutDraft, type ExpensePayoutPlan } from "~/lib/expense-payout";
+import { expenseBatchMatches, expensePayoutBatches, expenseReceiptDate, expenseReceiptDateChanges, planDissolveExpensePayout, planExpensePayout, type ExpensePayoutDraft, type ExpensePayoutPlan } from "~/lib/expense-payout";
 import { useApp } from "~/lib/store";
 import type { Expense } from "~/lib/types";
 import { money, uid } from "~/lib/utils";
@@ -89,7 +89,7 @@ export function useExpensePayout(onApplied: () => void) {
     const batch = expensePayoutBatches(current.all).find((item) => item.id === current.editingId);
     const selectedRows = current.all.filter((row) => input.ids.includes(row.id));
     const mixedStatus = selectedRows.some((row) => row.status !== selectedRows[0]?.status);
-    if ((mixedStatus || batch?.issues.includes("收款日期不一致")) && !input.statusConfirmed)
+    if (mixedStatus && !input.statusConfirmed)
       throw new Error("本批收款状态或日期不同，请明确选择本次状态与日期。");
     if (batch?.issues.some((issue) => !["收款状态不一致", "收款日期不一致"].includes(issue)) && !input.checkedIssues)
       throw new Error("请先核对本批不一致的信息，再选择本次统一的收款信息。");
@@ -97,6 +97,13 @@ export function useExpensePayout(onApplied: () => void) {
     let fileName = input.clearFile ? "" : batch?.fileName || "";
     let plan = planExpensePayout({ all: current.all, ids: input.ids, editingId: current.editingId, draft: input.draft, payoutId, fileName });
     assertSession(current, plan);
+    const receiptDate = plan.after[0].payoutDate;
+    const dateChanges = expenseReceiptDateChanges(plan.before, receiptDate);
+    if (input.draft.status === "已报销" && dateChanges.length) {
+      const originalDates = [...new Set(dateChanges.map((row) => expenseReceiptDate(row) || "未填写"))];
+      const examples = originalDates.slice(0, 6).join("、") + (originalDates.length > 6 ? ` 等 ${originalDates.length} 种` : "");
+      if (!confirm(`本次会修改 ${dateChanges.length} 笔已报销记录的到账日期。原日期为 ${examples}，将统一改为 ${receiptDate}。确认继续？`)) return;
+    }
     const alreadyPaid = plan.before.filter((row) => row.status === "已报销").length;
     if (input.draft.status === "未报销" && alreadyPaid &&
       !confirm(`这 ${plan.after.length} 笔合计¥${money(expensePayoutBatches(plan.after)[0].total)}，其中 ${alreadyPaid} 笔原为已报销。\n保存待收款将整批改为未报销并清除收款日期，保留本批关联。确认继续？`)) return;
@@ -129,7 +136,7 @@ export function useExpensePayout(onApplied: () => void) {
     const summary = `${plan.before.length}笔${total === undefined ? "" : `，合计¥${money(total)}`}`;
     const description = resetPaid
       ? "这些记录将恢复未报销，清除收款日期并解除合并。单据金额、购买凭证及收款账户保留。"
-      : "只解除合并及共用收款凭证的关联；单据金额、收款状态、日期和账户保持不变。原凭证文件保留在影像资料。";
+      : "只解除合并及共用收款凭证的关联。单据金额、收款状态、日期和账户保持不变。原回单仍在服务器文件目录，可用上一步撤销恢复关联。";
     if (!confirm(`${resetPaid ? "撤销本批收款" : "解除本批合并"}：${summary}？\n\n${description}`)) return;
     assertSession(current, plan);
     working.current = true; setBusy(true);

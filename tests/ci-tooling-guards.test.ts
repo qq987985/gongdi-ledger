@@ -80,8 +80,8 @@ test("C4④ ci/docker.workflow.yml：Release 必须只由 tag / 手动触发（w
     "windows job 缺 `if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'`" +
       " —— 没有它，推 main（哪怕只改文档）也会移动一次 Release",
   );
-  // tag 名优先：tag 是 v1.8.14 而 VERSION.txt 首行若是别的版本，也不能把 Release 发到别的 tag 上
-  assert.match(win, /github\.ref_name/, "version 步骤要读 github.ref_name（打 tag 时以 tag 名为准）");
+  assert.match(win, /TAG="\$GITHUB_REF_NAME"/, "带 tag 发包时应使用实际触发的 Git 标签");
+  assert.match(win, /\[ "\$\{TAG#v\}" = "\$VER" \] \|\| \{[^\n]*exit 1;/, "源码版本与标签不符应在打包前停止");
 
   // 同一个 job 里 pack + 发 Release 都要在守卫之后（不能有绕过 if 的第二个发版入口）
   const releases = countHits(yml, /action-gh-release@/);

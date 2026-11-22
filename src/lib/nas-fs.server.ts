@@ -332,8 +332,8 @@ export function appendAudit(row: Partial<AuditEntry>): Promise<AuditEntry> {
  * `LOG_KEEP_DAYS`、操作记录有 2 万条上限，备份什么策略都没有，点几次「立即备份 Excel」
  * 就多几份，长期运行会把数据盘写满。
  *
- * 规则：带时间戳的备份文件最多留最近 N 份（默认 **30**，`BACKUP_KEEP` 可覆盖，1–1000，非法回落默认）；
- * 固定名「考勤表.xlsx」（最新备份入口）**永不删**。
+ * 每本台账独立保留最近 N 份（默认 **30**，`BACKUP_KEEP` 可覆盖，1–1000，非法回落默认）；
+ * 固定名「考勤表.xlsx」是对应台账的最新备份。旧版直接放在 backups 下的文件原样保留。
  * 删除范围用 `isManagedBackupFile` 卡死 —— 只删这个程序自己生成的名字形状，
  * 用户手放进 backups 目录的其它文件（自己的对账表等）一个都不动。
  */
@@ -345,21 +345,25 @@ export function backupKeepCount(): number {
   return Math.min(Math.floor(raw), 1000);
 }
 
-/** 本程序生成的备份文件名：`YYYYMMDD_HHMMSS_考勤表.xlsx` 或固定名「考勤表.xlsx」 */
+const LATEST_BACKUP = "考勤表.xlsx";
+
+function backupDir(bookId: string): string {
+  return join(dataDir(), "backups", safeBookId(bookId));
+}
+
+/** 识别旧版和当前格式，但清理范围只在指定台账的新目录内。 */
 export function isManagedBackupFile(name: string): boolean {
-  if (name === "考勤表.xlsx") return true;
-  return /^\d{8}_\d{6}_考勤表\.xlsx$/.test(name);
+  return name === LATEST_BACKUP || /^\d{8}_\d{6}(?:_\d{3}_\d{8})?_考勤表\.xlsx$/.test(name);
 }
 
 /** 按保留份数清理旧备份，返回删掉的份数。只删自己生成的时间戳备份，固定名不动。 */
-export async function pruneBackups(keep = backupKeepCount()): Promise<number> {
+export async function pruneBackups(bookId: string, keep = backupKeepCount(), justSaved = ""): Promise<number> {
   if (!persistOn()) return 0;
-  const dir = join(dataDir(), "backups");
-  const files = (await listDirSafe(dir)).filter((f) => isManagedBackupFile(f) && f !== "考勤表.xlsx");
+  const dir = backupDir(bookId);
+  const files = (await listDirSafe(dir)).filter((f) => isManagedBackupFile(f) && f !== LATEST_BACKUP);
   if (files.length <= keep) return 0;
-  // 文件名前缀就是 YYYYMMDD_HHMMSS，字典序 = 时间序（同一秒内会互相覆盖，不会重复）
-  files.sort();
-  const doomed = files.slice(0, files.length - keep);
+  // 文件名按时间与同毫秒序号排序；时钟倒调也保留刚保存且即将返回给用户的那一份。
+  const doomed = files.sort().filter((name) => name !== justSaved).slice(0, files.length - keep);
   let removed = 0;
   for (const f of doomed) {
     try {
@@ -373,26 +377,42 @@ export async function pruneBackups(keep = backupKeepCount()): Promise<number> {
   return removed;
 }
 
-export async function saveBackup(buf: Buffer, filename: string): Promise<string> {
-  if (!persistOn()) return "";
-  await ensureDirs();
-  const root = dataDir();
-  const safe = filename.replace(/[\\/]/g, "") || "backup.xlsx";
-  const dest = join(root, "backups", safe);
-  await mkdir(join(root, "backups"), { recursive: true });
-  // 0 字节不是备份：它会把「最新备份」固定名覆盖成空文件（路由已先 400，这里再兜一层 ——
-  // 函数是唯一的写入口，将来多一个调用方也不会漏）。
+const backupQueues = new Map<string, Promise<unknown>>();
+
+async function availableBackupName(dir: string, at: Date): Promise<string> {
+  const pad = (n: number, width = 2) => String(n).padStart(width, "0");
+  const stamp = `${at.getFullYear()}${pad(at.getMonth() + 1)}${pad(at.getDate())}_${pad(at.getHours())}${pad(at.getMinutes())}${pad(at.getSeconds())}_${pad(at.getMilliseconds(), 3)}`;
+  const prefix = `${stamp}_`;
+  const existing = (await listDirSafe(dir)).filter((name) => name.startsWith(prefix) && isManagedBackupFile(name));
+  const after = existing.reduce((next, name) => Math.max(next, Number(name.slice(prefix.length, prefix.length + 8)) + 1), 0);
+  return `${prefix}${pad(after, 8)}_${LATEST_BACKUP}`;
+}
+
+export async function saveBackup(buf: Buffer, bookId: string, at?: Date): Promise<{ filename: string; path: string } | null> {
+  if (!persistOn()) return null;
+  const id = safeBookId(bookId);
+  const dir = backupDir(id);
   if (buf.length === 0) {
-    await logServer("warn", "备份写入被拒：内容为 0 字节", { dest });
-    return "";
+    await logServer("warn", "备份写入被拒：内容为 0 字节", { bookId: id });
+    return null;
   }
-  // 原子写：temp + rename。先落带时间戳的那份，再更新固定名「考勤表.xlsx」——
-  // 顺序反了的话，中途崩溃会留下「最新备份指向一份不存在/半截的文件」。
-  await atomicWriteFile(dest, buf);
-  await atomicWriteFile(join(root, "backups", "考勤表.xlsx"), buf);
-  // 写完再清理：新备份一定在保留范围内，不会被自己刚写的那份挤掉
-  await pruneBackups();
-  return dest;
+  const write = async () => {
+    await mkdir(dir, { recursive: true });
+    const filename = await availableBackupName(dir, at || new Date());
+    // 先保存可恢复的历史文件，再更新本册最新备份。
+    await atomicWriteFile(join(dir, filename), buf);
+    await atomicWriteFile(join(dir, LATEST_BACKUP), buf);
+    await pruneBackups(id, backupKeepCount(), filename);
+    return { filename, path: `data/backups/${id}/${filename}` };
+  };
+  const previous = backupQueues.get(dir) || Promise.resolve();
+  const next = previous.then(write, write);
+  backupQueues.set(dir, next);
+  try {
+    return await next;
+  } finally {
+    if (backupQueues.get(dir) === next) backupQueues.delete(dir);
+  }
 }
 export async function listBookIds(): Promise<string[]> {
   const dir = join(dataDir(), "books");

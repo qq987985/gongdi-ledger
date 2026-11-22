@@ -1,5 +1,6 @@
 import type { AuditEntry } from "./types";
 import { toast } from "sonner";
+import { bookFetch } from "./book-request";
 
 /** 只在第一次失败时提醒，避免连续操作时刷屏 */
 let warned = false;
@@ -13,7 +14,7 @@ let warned = false;
  */
 export async function logOp(action: string, detail = "", module = ""): Promise<void> {
   try {
-    const r = await fetch("/api/audit", {
+    const r = await bookFetch("/api/audit", {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },
@@ -39,7 +40,7 @@ export async function logOp(action: string, detail = "", module = ""): Promise<v
 }
 
 export async function fetchAudit(): Promise<AuditEntry[]> {
-  const r = await fetch("/api/audit", { credentials: "include" });
+  const r = await bookFetch("/api/audit", { credentials: "include" });
   if (!r.ok) {
     console.warn(`读取操作记录失败（${r.status}）`);
     return [];

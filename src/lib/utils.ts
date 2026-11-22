@@ -79,8 +79,9 @@ export function toggleSel(ids: string[], id: string, on: boolean): string[] {
   return ids.filter((x) => x !== id);
 }
 
-export function confirmBatchDelete(kind: string, count: number, extra = ""): boolean {
+export function confirmBatchDelete(kind: string, count: number, extra = "", undoable = false): boolean {
   if (count <= 0 || typeof window === "undefined") return false;
   const more = extra ? `\n${extra}` : "";
-  return window.confirm(`确定删除选中的 ${count} 条${kind}？${more}\n删除后不能撤销。`);
+  const recovery = undoable ? "可在页面上方撤销本次删除。" : "删除后不能撤销。";
+  return window.confirm(`确定删除选中的 ${count} 条${kind}？${more}\n${recovery}`);
 }

@@ -14,6 +14,7 @@ import { dateYear, derivedYears, parseDateYmd, localToday } from "~/lib/dates";
 import { money, confirmBatchDelete, toggleSel, uid } from "~/lib/utils";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
+import { withLedgerUndo } from "~/lib/ledger-undo";
 import { useGuardedClose } from "~/lib/confirm-close";
 import { ALL_BUCKETS, bucketRaw } from "~/lib/buckets";
 import { round2 } from "~/lib/wage";
@@ -120,8 +121,8 @@ function PaymentsPage() {
   function dropIds(ids: string[], hint: string) {
     if (!ids.length) return;
     if (blockedWrite("payments.delete", permLabel("payments.delete"))) return;
-    if (!confirmBatchDelete("发放记录", ids.length, "只删发放流水。人员档案和考勤不动。")) return;
-    removePayments(ids);
+    if (!confirmBatchDelete("发放记录", ids.length, "只删发放流水。人员档案和考勤不动。", true)) return;
+    withLedgerUndo("删除发放", ["payments"], () => removePayments(ids), "payments.delete", "发放");
     setSelected((s) => s.filter((id) => !ids.includes(id)));
     toast.success(hint);
   }
@@ -133,14 +134,14 @@ function PaymentsPage() {
       toast.error("请选择或填写发放日期");
       return;
     }
-    // 这个按钮会把**已有日期**的记录一并改写（store 是无条件覆盖），且改完不可撤销：
+    // 这个按钮会把已有日期的记录一并改写：
     // 按 §6.11 批量操作必须有确认，并把「会改写几笔已有日期」写清楚（1.8.1）
     const overwrite = store.payments.filter((p) => ids.includes(p.id) && (p.date || "").trim() && p.date !== d).length;
     const msg = overwrite
-      ? `给所选的 ${ids.length} 笔填发放日期「${d}」？\n\n其中 ${overwrite} 笔原来已有日期，会被一并改写成 ${d}，改完不能撤销（已发/待发汇总会跟着变）。`
+      ? `给所选的 ${ids.length} 笔填发放日期「${d}」？\n\n其中 ${overwrite} 笔已有日期，确认后将同步更新已发和待发汇总。可在页面上方撤销本次改动。`
       : `给所选的 ${ids.length} 笔填发放日期「${d}」？`;
     if (!confirm(msg)) return;
-    patchPayments(ids, { date: d } as any);
+    withLedgerUndo("批量修改发放日期", ["payments"], () => patchPayments(ids, { date: d }), "payments.edit", "发放");
     setSelected([]);
     toast.success(`已给 ${ids.length} 笔补上日期 ${d}`);
   }
@@ -196,7 +197,7 @@ function PaymentsPage() {
     )
       return;
     // 一次性落盘：store 的 addPayments 只写一条操作记录（逐笔写会灌 30 条记录刷屏）
-    const n = addPayments(rows);
+    const n = withLedgerUndo("批量生成待发放", ["payments"], () => addPayments(rows), "payments.edit", "发放");
     setPendingOpen(false);
     if (!n) {
       toast.error("没有生成任何记录（名单已变化，请重试）");
@@ -423,14 +424,14 @@ function PaymentsPage() {
             onSave={(row) => {
               if (blockedWrite("payments.edit", permLabel("payments.edit"))) return false;
               if (creating) {
-                addPayment({
+                withLedgerUndo("新增发放", ["payments"], () => addPayment({
                   owner: row.owner,
                   receiver: row.receiver,
                   date: row.date,
                   amount: row.amount,
                   source: row.source,
                   remark: row.remark,
-                });
+                }), "payments.edit", "发放");
                 toast.success(
                   row.date
                     ? isProxyReceiver(row)
@@ -442,14 +443,14 @@ function PaymentsPage() {
                 setCreating(false);
                 return;
               }
-              patchPayments([row.id], {
+              withLedgerUndo("修改发放", ["payments"], () => patchPayments([row.id], {
                 owner: row.owner,
                 receiver: row.receiver,
                 date: row.date,
                 amount: row.amount,
                 source: row.source,
                 remark: row.remark,
-              });
+              }), "payments.edit", "发放");
               setEditing(row);
               toast.success("发放已保存");
             }}

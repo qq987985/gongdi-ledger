@@ -1,7 +1,7 @@
 import * as React from "react";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, Link } from "@tanstack/react-router";
 import { Input } from "~/components/ui/input";
-import { Need, useCanSave } from "~/components/can";
+import { Need, useCan, useCanSave } from "~/components/can";
 import {
   DocActions,
   DOC_KIND_LABEL,
@@ -11,7 +11,6 @@ import {
   receiptWorkerBase,
   attendanceBase,
 } from "~/components/doc-actions";
-import { round2 } from "~/lib/wage";
 import { attendanceDocBelong, insuranceContractFiles } from "~/lib/file-list";
 import { useApp } from "~/lib/store";
 
@@ -22,6 +21,7 @@ function safeBase(s: string) {
 function FilesPage() {
   // 只读账号：影像资料页只留查看/下载/复制，替换与删除按钮隐藏（1.8.7）
   const canEditFile = useCanSave("files.edit");
+  const canViewExpense = useCan("expenses.view");
   const {
     year,
     attendanceDocs,
@@ -125,8 +125,6 @@ function FilesPage() {
       seenP.add(e.payoutId);
       const group = (expenses || []).filter((x: any) => x.payoutId === e.payoutId);
       const sib = group.length;
-      const total = group.reduce((s: number, x: any) => s + (x.amount || 0), 0);
-      const amt = Number.isInteger(total) ? String(total) : String(round2(total));
       out.push({
         id: e.payoutId,
         kind: "payout",
@@ -135,7 +133,6 @@ function FilesPage() {
         extra: [e.payAccount, e.forWhom || e.claimant, sib > 1 ? `${sib}笔一起` : "", e.payoutDate, e.status]
           .filter(Boolean)
           .join(" · "),
-        suggest: `收报销款-${amt}-${sib}笔`,
         source: "payout",
       });
     }
@@ -168,7 +165,7 @@ function FilesPage() {
         <header>
           <h1 className="font-display text-2xl font-semibold">影像资料</h1>
           <p className="mt-1 text-sm text-muted">
-            文件在 NAS 的 data/photos 下：报量单、发票、收款回单、考勤影像、合同扫描件、保险合同、报销凭证、报销打款。可查看、下载、复制、替换、删除。
+            可查看、下载各类影像。报销打款凭证在对应的收款批次中更换或解除关联。
           </p>
         </header>
         <div className="flex flex-wrap items-end gap-2 rounded-xl border border-line bg-surface p-4">
@@ -225,7 +222,12 @@ function FilesPage() {
                   <td className="p-3 font-medium">{r.fileName}</td>
                   <td className="p-3 text-muted">{r.extra || "—"}</td>
                   <td className="p-3">
-                    <DocActions
+                    {r.source === "payout" ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <DocActions id={r.id} kind="payout" fileName={r.fileName} readOnly allowCopy={false} />
+                        {canViewExpense ? <Link to="/expenses" search={{ payoutBatch: r.id }} className="text-xs text-accent underline underline-offset-2">打开收款批次</Link> : null}
+                      </div>
+                    ) : <DocActions
                       id={r.id}
                       kind={r.kind}
                       fileName={r.fileName}
@@ -240,10 +242,6 @@ function FilesPage() {
                         } else if (r.source === "expense") {
                           for (const e of expenses || []) {
                             if (e.voucherId === r.id) upsertExpense({ ...e, voucherFileName: name });
-                          }
-                        } else if (r.source === "payout") {
-                          for (const e of expenses || []) {
-                            if (e.payoutId === r.id) upsertExpense({ ...e, payoutFileName: name });
                           }
                         } else if (r.source === "insurance") {
                           // 保险合同：替换的是这张保单 contracts 里的那一份（同一份文件 id 不变）
@@ -265,10 +263,6 @@ function FilesPage() {
                           for (const e of expenses || []) {
                             if (e.voucherId === r.id) upsertExpense({ ...e, voucherFileName: "", voucherId: "" });
                           }
-                        } else if (r.source === "payout") {
-                          for (const e of expenses || []) {
-                            if (e.payoutId === r.id) upsertExpense({ ...e, payoutFileName: "", payoutId: "" });
-                          }
                         } else if (r.source === "insurance") {
                           for (const p of insurancePolicies || []) {
                             if (!(p.contracts || []).some((c: any) => c.id === r.id)) continue;
@@ -276,7 +270,7 @@ function FilesPage() {
                           }
                         } else patchContractEntry(r.id, { fileName: "" });
                       }}
-                    />
+                    />}
                   </td>
                 </tr>
               ))}

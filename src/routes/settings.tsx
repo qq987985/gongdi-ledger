@@ -13,8 +13,10 @@ import { MembersCard } from "~/components/settings/members-card";
 import { AccountsCard } from "~/components/settings/accounts-card";
 import { BatchRules } from "~/components/settings/batch-rules";
 import { useApp } from "~/lib/store";
-import { derivedYears, monthStatus, nextYear, confirmRemoveYear } from "~/lib/dates";
+import { derivedYears, monthStatus, nextYear } from "~/lib/dates";
 import { pushNasBackup } from "~/lib/nas-sync";
+import { removeAttendanceYear } from "~/lib/remove-attendance-year";
+import { bookFetch } from "~/lib/book-request";
 import { nasEnabled } from "~/lib/nas-flag";
 import { backupKeep } from "~/lib/backup-keep";
 import { clearAllPhotos } from "~/lib/photos";
@@ -25,7 +27,7 @@ import { RESTORE_AFTER_CHECK, RESTORE_BEFORE, RESTORE_COVERED, RESTORE_MERGE_NOT
 
 function SettingsPage() {
   const store = useApp();
-  const { year, setYear, addYear, removeYear, people, replacePeople, clearAll, attendance } = store;
+  const { year, setYear, addYear, people, replacePeople, clearAll, attendance } = store;
   const years = derivedYears(store);
   const [custom, setCustom] = React.useState(nextYear(years));
   const [wage, setWage] = React.useState(0);
@@ -85,14 +87,7 @@ function SettingsPage() {
                     <Button
                       variant="ghost"
                       size="sm"
-                      onClick={async () => {
-                        if (!confirmRemoveYear(y, filled)) return;
-                        try {
-                          if (nasEnabled()) await pushNasBackup();
-                        } catch {}
-                        removeYear(y);
-                        toast.success(`已删除 ${y} 年考勤。人员与发放记录仍在。`);
-                      }}
+                      onClick={() => void removeAttendanceYear(y)}
                     >
                       删除
                     </Button>
@@ -168,8 +163,8 @@ function SettingsPage() {
           </p>
           {nasEnabled() ? (
             <p className="mt-1 text-xs text-subtle">
-              备份保留策略：data/backups 里带时间戳的备份只留最近 {backupKeep()} 份（旧备份会自动清理），
-              固定名「考勤表.xlsx」永远是最新一份、不会被删。份数可用环境变量 BACKUP_KEEP 调整。
+              备份保留策略。当前台账的备份保存在 data/backups 下的本册目录，带时间戳的备份保留最近 {backupKeep()} 份。
+              「考勤表.xlsx」为本册最新备份。份数可用环境变量 BACKUP_KEEP 调整。
             </p>
           ) : null}
           <div className="mt-3 flex flex-wrap gap-2">
@@ -182,10 +177,11 @@ function SettingsPage() {
                   setBackingUp(true);
                   try {
                     const r = await pushNasBackup();
-                    toast.success(`已备份到 data/backups/${r.filename}`);
-                    setBackupInfo(r.summary);
-                  } catch {
-                    toast.error("备份失败");
+                    const path = r.path || `data/backups/${r.filename}`;
+                    toast.success(`已备份到 ${path}`);
+                    setBackupInfo(`${path} · ${r.summary}`);
+                  } catch (error) {
+                    toast.error(error instanceof Error && error.message !== "backup failed" ? error.message : "备份失败");
                   } finally {
                     setBackingUp(false);
                   }
@@ -277,8 +273,7 @@ function SettingsPage() {
       <section className="rounded-xl border border-line bg-surface p-5 lg:col-span-2" data-testid="restore-entry">
         <h2 className="font-semibold">从备份恢复</h2>
         <p className="mt-1 text-sm text-muted">
-          备份文件（<code>data/backups/</code> 里那份 Excel）本身就是一份「整本台账」，
-          <b>恢复走既有的整本导入流程</b>：<b>导入 → 导入整本台账</b>，选中备份文件即可。{RESTORE_MERGE_NOTE}
+          从 <code>data/backups/</code> 找到对应台账的 Excel，再到<b>导入 → 导入整本台账</b>选择该文件。{RESTORE_MERGE_NOTE}
         </p>
         <div className="mt-3 grid gap-3 md:grid-cols-2">
           <div className="rounded-lg border border-line bg-bg-elevated p-3">
@@ -352,7 +347,7 @@ function SettingsPage() {
               if (!confirm("把历史公共目录里的影像按姓名/合同归入本台账？\n\n不会删除、不会覆盖已有文件。")) return;
               setAdopting(true);
               try {
-                const r = await fetch("/api/photo-adopt", { method: "POST", credentials: "include" });
+                const r = await bookFetch("/api/photo-adopt", { method: "POST", credentials: "include" });
                 const j = await r.json();
                 if (!r.ok) throw new Error(j?.error || "归入失败");
                 toast.success(`已归入照片 ${j.photos || 0} 个、文档 ${j.docs || 0} 个${j.skipped ? `，跳过已存在 ${j.skipped} 个` : ""}`);

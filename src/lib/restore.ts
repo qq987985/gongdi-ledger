@@ -53,6 +53,7 @@ export const RESTORE_COVERED = [
 /** 备份文件里**没有**的东西（Excel 口径之外，恢复不会带来） */
 export const RESTORE_NOT_COVERED = [
   "照片与影像原文件（人员证件照、合同扫描件、报销凭证、打款凭证）—— Excel 里只有文件名，恢复后文件不跟着回来",
+  "报销收款批次和影像关联编号。需要准确恢复关联时，使用本册原始台账及对应影像备份。",
   "账号、成员与权限（在 data/accounts.json 里，不在台账 Excel 内）",
   "操作记录（data/audit.json）与年度/界面偏好（如界面风格）",
 ];
@@ -60,7 +61,7 @@ export const RESTORE_NOT_COVERED = [
 /** 恢复前 / 恢复后要做的动作（页面上按这个顺序渲染） */
 export const RESTORE_BEFORE = [
   "先点同一张卡片上的「立即备份 Excel」留一份当前状态（万一恢复方向错了还能回去）",
-  "确认要恢复的是哪一份：data/backups/ 里固定名「考勤表.xlsx」是最新一份，带时间戳的是历次备份",
+  "核对备份所属台账及时间。data/backups/ 下每册有独立目录，册内「考勤表.xlsx」为最新备份。升级前散放在 data/backups/ 的旧文件仍可手工选取。",
 ];
 
 export const RESTORE_AFTER_CHECK = [
@@ -81,4 +82,4 @@ export const RESTORE_AFTER_CHECK = [
 export const RESTORE_MERGE_NOTE =
   "恢复是「补齐」不是「抹掉重来」：同名班组、同名人员、同保单号、重复的发放 / 报销 / 合同（年份+项目号+项目名称）" +
   "会被跳过，现有数据保留；同一人同一月的考勤会被备份里的那一行覆盖（等于把这个月回滚成备份时的数值）。" +
-  "要从备份彻底覆盖当前台账，先清空台账（设置 → 清空全部数据）再恢复，或用分模块导入里的「替换」模式。";
+  "如需完整还原原册，请先备份现有数据，再使用事故前的原始台账和配套影像备份。";

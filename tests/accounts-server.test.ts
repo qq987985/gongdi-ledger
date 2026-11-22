@@ -7,6 +7,7 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -67,6 +68,30 @@ test("完全没有 accounts.json ≠ 损坏（全新安装仍应进入初始化�
   } finally {
     process.env.DATA_DIR = prev;
   }
+});
+
+test("并发停用与资料更新都保留，创建同名账户时第二笔按最新状态校验", async () => {
+  const target = { id: "u2", username: "member", name: "成员", role: "user", hash: "legacy", tokenSalt: "t2" };
+  const admin = { id: "u1", username: "admin", name: "管理员", role: "admin", hash: "legacy", tokenSalt: "t1" };
+  const auth = { "content-type": "application/json", "x-user": admin.id, "x-token": createHash("sha256").update("sess:u1:t1").digest("hex") };
+  await writeAccounts({ users: [admin, target], books: [{ id: "default", name: "默认台账", ownerId: admin.id }] });
+  const op = (body: Record<string, unknown>) => A.handleAuthPost(new Request("http://local/api/auth", {
+    method: "POST", headers: auth, body: JSON.stringify(body),
+  }));
+  const [off, update] = await Promise.all([
+    op({ op: "setDisabled", id: target.id, disabled: true }),
+    op({ op: "updateUser", id: target.id, name: "更新后的成员" }),
+  ]);
+  assert.equal(off.status, 200);
+  assert.equal(update.status, 200);
+  const saved = (await A.ensureAccounts()).users.find((u) => u.id === target.id);
+  assert.ok(saved?.disabled, "更新资料不应复活已停用账号");
+  assert.equal(saved.name, "更新后的成员");
+
+  const create = { op: "createUser", username: "same-name", password: "12345678" };
+  const responses = await Promise.all([op(create), op(create)]);
+  assert.deepEqual(responses.map((response) => response.status).sort(), [200, 400]);
+  assert.equal((await A.ensureAccounts()).users.filter((u) => u.username === create.username).length, 1);
 });
 
 test("D3：审计并发写入不丢条目（读—改—写必须排队）", async () => {

@@ -2,8 +2,8 @@ import * as React from "react";
 import { ChevronLeft, ChevronRight, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
-import { confirmRemoveYear, monthStatus, nextYear } from "~/lib/dates";
-import { flushPendingLedger } from "~/lib/nas-sync";
+import { nextYear } from "~/lib/dates";
+import { removeAttendanceYear } from "~/lib/remove-attendance-year";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { confirmLeaveUnsaved } from "~/lib/unsaved";
@@ -15,8 +15,6 @@ export function YearSwitcher({ compact }: { compact?: boolean }) {
   const years = useApp((s) => s.years);
   const setYear = useApp((s) => s.setYear);
   const addYear = useApp((s) => s.addYear);
-  const removeYear = useApp((s) => s.removeYear);
-  const attendance = useApp((s) => s.attendance);
   const list = years?.length ? years : [year || 2026];
   const idx = Math.max(0, list.indexOf(year));
   const prev = list[idx - 1];
@@ -37,25 +35,6 @@ export function YearSwitcher({ compact }: { compact?: boolean }) {
     if (blockedWrite("settings.year", permLabel("settings.year"))) return;
     const created = addYear(upcoming);
     toast.success(`${created} 年已展开`);
-  }
-  async function dropYear(y: number) {
-    if (blockedWrite("settings.year", permLabel("settings.year"))) return;
-    if (list.length <= 1) {
-      toast.error("至少保留一年，不能删光");
-      return;
-    }
-    const filled = Array.from({ length: 12 }, (_, i) => monthStatus(attendance, y, i + 1).filled > 0).filter(Boolean).length;
-    if (!confirmRemoveYear(y, filled)) return;
-    // G3 / 专家评审 B18：这里原来是 `pullNasLedger()`（**先覆盖本机**）—— 本机还没推上去的改动
-    // 会被服务器版本盖掉。删年度是「改本机数据 + 等自动保存」，所以必须先 flush；
-    // 推不上去就**中止删除并保留本机改动**，让用户自己决定（否则这次删除会叠在被丢掉的改动上）。
-    const flushed = await flushPendingLedger();
-    if (flushed.status === "failed") {
-      toast.error(`本机改动还没保存成功，先不删年度：${flushed.reason}`);
-      return;
-    }
-    removeYear(y);
-    toast.success(`已删除 ${y} 年考勤。人员、照片、发放记录都还在。`);
   }
   if (compact)
     return (
@@ -106,7 +85,7 @@ export function YearSwitcher({ compact }: { compact?: boolean }) {
           <button
             type="button"
             className="flex h-9 w-full items-center justify-center gap-1 rounded-sm border border-dashed border-line px-2 text-xs text-muted hover:border-danger hover:text-danger"
-            onClick={() => dropYear(year)}
+            onClick={() => void removeAttendanceYear(year)}
           >
             <Trash2 className="size-3.5" /> 删除 {year} 年
           </button>

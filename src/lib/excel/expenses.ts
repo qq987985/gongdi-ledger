@@ -1,36 +1,60 @@
 import type * as XLSX from "xlsx";
-import { uid } from "../utils";
 import type { Expense } from "../types";
+import { expenseReceiptDate } from "../expense-payout";
 import {
+  cellStr,
   isTotalRow,
   normalizeDate,
   noteSheet,
   numCell,
   numOut,
-  numPick,
+  parseNum,
   parseNumber,
   pick,
   readWb,
   sheetFromAoa,
-  sheetRecords,
   titledSheet,
   utils,
   type Row,
 } from "./common";
 
+const NAME_COLUMNS = ["项目名称", "名称", "name"];
+const AMOUNT_COLUMNS = ["金额", "amount"];
+const QTY_COLUMNS = ["数量", "qty"];
+const PRICE_COLUMNS = ["单价", "price"];
+const ID_COLUMN = "记录编号（勿修改）";
+const ID_COLUMNS = [ID_COLUMN, "记录编号"];
+
+function safeRecordId(id: string): boolean {
+  return id.length <= 128 && id !== "." && id !== ".." && !/[\\/:*?"<>|\u0000-\u001f\u007f]/.test(id);
+}
+
 export function rowToExpense(row: Row, fallbackYear?: number): Expense | null {
-  const name = pick(row, ["项目名称", "名称", "name"]);
-  if (!name || isTotalRow(name)) return null;
-  // 单元格有值（哪怕 0）就按值用；只有整列缺失（老模板）才回落到 数量×单价 / 1
-  const amt = numCell(row, ["金额", "amount"]);
-  const qtyCell = numCell(row, ["数量", "qty"]);
-  const priceCell = numCell(row, ["单价", "price"]);
-  const amount = amt.n;
-  const year = parseNumber(pick(row, ["年份"])) || fallbackYear || new Date().getFullYear();
+  const name = pick(row, NAME_COLUMNS);
+  if (isTotalRow(name) || (!name && isTotalRow(pick(row, ["序号"])))) return null;
+  if (!name) throw new Error("项目名称为空");
+  const amountColumn = AMOUNT_COLUMNS.some((column) => column in row);
+  const qtyCell = numCell(row, QTY_COLUMNS);
+  const priceCell = numCell(row, PRICE_COLUMNS);
+  // 只有旧表整列缺失才按数量×单价，金额列存在时必须明确填有效数值（包括 0）。
   const qty = qtyCell.has ? qtyCell.n : 1;
+  let amount = parseNum(pick(row, AMOUNT_COLUMNS));
+  if (amountColumn) {
+    if (amount === null) throw new Error("金额为空或不是有效数字");
+  } else {
+    const price = parseNum(pick(row, PRICE_COLUMNS));
+    if (price === null || (qtyCell.has && parseNum(pick(row, QTY_COLUMNS)) === null)) {
+      throw new Error("旧表没有金额列，需填写有效的数量和单价才能计算");
+    }
+    amount = qty * price;
+    if (!Number.isFinite(amount)) throw new Error("数量乘单价超出有效金额范围");
+  }
+  const id = pick(row, ID_COLUMNS);
+  if (id && !safeRecordId(id)) throw new Error("记录编号格式不正确，请保留导出的编号或将新行编号留空");
+  const year = parseNumber(pick(row, ["年份"])) || fallbackYear || new Date().getFullYear();
   const price = priceCell.has ? priceCell.n : amount;
   return {
-    id: uid(),
+    id,
     year,
     name,
     period: pick(row, ["期间", "购买时间", "日期"]) || "",
@@ -38,7 +62,7 @@ export function rowToExpense(row: Row, fallbackYear?: number): Expense | null {
     unit: pick(row, ["单位"]) || "项",
     qty,
     price,
-    amount: amt.has ? amount : qty * price,
+    amount,
     remark: pick(row, ["备注"]),
     payMethod: pick(row, ["支付方式"]) || "现金",
     status: /已报销/.test(pick(row, ["状态"])) ? "已报销" : "未报销",
@@ -57,12 +81,48 @@ export function rowToExpense(row: Row, fallbackYear?: number): Expense | null {
   };
 }
 
+export function parseExpenseWorksheet(sheet: XLSX.WorkSheet | undefined, fallbackYear?: number): Expense[] {
+  if (!sheet?.["!ref"]) return [];
+  const firstLine = utils.decode_range(sheet["!ref"]).s.r + 1;
+  const table = utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: "", raw: true, blankrows: true });
+  const heading = table.findIndex((row) => row.some((value) => NAME_COLUMNS.includes(String(value).trim())));
+  if (heading < 0) throw new Error("报销表缺少「项目名称」列，请使用报销模板或软件导出的文件。");
+  const headers = table[heading].map((value) => String(value).trim());
+  const rows: Expense[] = [];
+  const errors: string[] = [];
+  const idLines = new Map<string, number>();
+  for (let index = heading + 1; index < table.length; index++) {
+    const row: Row = {};
+    headers.forEach((header, column) => {
+      if (header) row[header] = cellStr(table[index][column], header);
+    });
+    if (!Object.values(row).some(Boolean)) continue;
+    const line = firstLine + index;
+    try {
+      const expense = rowToExpense(row, fallbackYear);
+      if (!expense) continue;
+      if (expense.id) {
+        const previous = idLines.get(expense.id);
+        if (previous !== undefined) throw new Error(`记录编号与第 ${previous} 行重复，请核对，新增明细的编号留空`);
+        idLines.set(expense.id, line);
+      }
+      rows.push(expense);
+    } catch (error) {
+      errors.push(`第 ${line} 行：${error instanceof Error ? error.message : "报销数据无效"}`);
+    }
+  }
+  if (errors.length) {
+    const shown = errors.slice(0, 8);
+    if (errors.length > shown.length) shown.push(`另有 ${errors.length - shown.length} 行有问题。`);
+    throw new Error(`报销表有 ${errors.length} 行需要修正，整份文件未导入。\n${shown.join("\n")}`);
+  }
+  return rows;
+}
+
 export function parseExpenseSheet(buf: ArrayBuffer | Uint8Array, fallbackYear?: number): Expense[] {
   const wb = readWb(buf);
   const preferred = wb.SheetNames.find((n) => n.includes("报销")) || wb.SheetNames[0];
-  return sheetRecords(wb.Sheets[preferred])
-    .map((row) => rowToExpense(row, fallbackYear))
-    .filter((x): x is Expense => x !== null);
+  return parseExpenseWorksheet(wb.Sheets[preferred], fallbackYear);
 }
 export function expenseTemplateWb(): XLSX.WorkBook {
   const wb = utils.book_new();
@@ -71,9 +131,9 @@ export function expenseTemplateWb(): XLSX.WorkBook {
     titledSheet("报销单导入模板", [
       [
         "年份", "项目名称", "购买时间", "期间", "单位", "数量", "单价", "金额", "支付方式",
-        "打款方式", "状态", "报销人", "收款人", "开户行", "打款账户", "打款日期", "备注",
+        "打款方式", "状态", "报销人", "收款人", "开户行", "打款账户", "打款日期", "备注", ID_COLUMN,
       ],
-      [2026, "示例材料", "2026-04-01", "2026-04-01", "项", 1, 100, 100, "现金", "转账", "未报销", "张三", "张三", "", "", "", "示例，导入前请改"],
+      [2026, "示例材料", "2026-04-01", "2026-04-01", "项", 1, 100, 100, "现金", "转账", "未报销", "张三", "张三", "", "", "", "示例，导入前请改", ""],
     ]),
     "报销单",
   );
@@ -82,7 +142,8 @@ export function expenseTemplateWb(): XLSX.WorkBook {
     noteSheet([
       "填写说明（此表不会导入）",
       "项目名称、金额必填。状态填「未报销」或「已报销」。",
-      "凭证文件名只作对照，原件仍在 data/photos。",
+      "金额是零请填 0。首次新增明细的记录编号留空，导出的编号请保留，不要复制到新行。",
+      "凭证文件名只作对照，Excel 不包含原件或收款批次关联。",
     ]),
     "填写说明",
   );
@@ -93,7 +154,7 @@ export function expenseSheetAoa(expenses: Expense[]): unknown[][] {
     ["报销单"],
     [
       "序号", "年份", "项目名称", "购买时间", "期间", "单位", "数量", "单价", "金额", "支付方式",
-      "打款方式", "状态", "报销人", "收款人", "开户行", "打款账户", "打款日期", "备注", "凭证文件", "打款凭证",
+      "打款方式", "状态", "报销人", "收款人", "开户行", "打款账户", "打款日期", "备注", "凭证文件", "打款凭证", ID_COLUMN,
     ],
   ];
   [...expenses]
@@ -103,8 +164,8 @@ export function expenseSheetAoa(expenses: Expense[]): unknown[][] {
         i + 1, e.year || "", e.name || "", e.date || "", e.period || "", e.unit || "",
         numOut(e.qty), numOut(e.price), numOut(e.amount), e.payMethod || "", e.payoutMethod || "",
         e.status || "", e.claimant || "", e.forWhom || "", e.payBank || "",
-        e.payCardNo || e.payAccount || "", e.payoutDate || "", e.remark || "",
-        e.voucherFileName || "", e.payoutFileName || "",
+        e.payCardNo || e.payAccount || "", expenseReceiptDate(e), e.remark || "",
+        e.voucherFileName || "", e.payoutFileName || "", safeRecordId(e.id || "") ? e.id || "" : "",
       ]);
     });
   return expAoa;

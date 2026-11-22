@@ -107,18 +107,39 @@ jobs:
       - name: version
         id: ver
         run: |
-          VER=$(head -n1 VERSION.txt | awk '{print $1}' | tr -d '[:space:]')
-          # 打 tag 时以 tag 名为准（v1.8.14 → 1.8.14），避免 tag 与 VERSION.txt 不一致时发到别的 tag 上
-          TAG="${{ github.ref_name }}"
-          case "$TAG" in v*) VER="${TAG#v}";; esac
-          [ -n "$VER" ] || VER=latest
+          VER=$(head -n1 VERSION.txt | tr -d '\r')
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "VERSION.txt 首行格式不正确" >&2; exit 1; }
+          TAG="v$VER"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            TAG="$GITHUB_REF_NAME"
+            [ "${TAG#v}" = "$VER" ] || { echo "发布标签与 VERSION.txt 不一致" >&2; exit 1; }
+          else
+            # 网页手动发包可能遇到同名历史 tag，必须确认它确实指向正在打包的提交。
+            REFS=$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+            TARGET=$(awk '/\^\{\}$/ { peeled=$1; next } { ref=$1 } END { print peeled ? peeled : ref }' <<< "$REFS")
+            [ -z "$TARGET" ] || [ "$TARGET" = "$GITHUB_SHA" ] || { echo "已有发布标签指向另一提交" >&2; exit 1; }
+          fi
           echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
       - name: pack
         run: bash win/pack.sh
+      - name: 验证 Windows 附件
+        env:
+          EXPECTED_VERSION: ${{ steps.ver.outputs.ver }}
+        run: |
+          test -s gongdi-windows.zip
+          unzip -tq gongdi-windows.zip
+          for file in VERSION.txt app/VERSION.txt; do
+            PACKED=$(unzip -p gongdi-windows.zip "$file")
+            FIRST=$(head -n1 <<< "$PACKED" | tr -d '\r')
+            [ "$FIRST" = "$EXPECTED_VERSION" ] || { echo "安装包版本不一致：$file" >&2; exit 1; }
+          done
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.ver.outputs.ver }}
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: 工地台账 ${{ steps.ver.outputs.ver }} Windows
           body_path: VERSION.txt
           files: gongdi-windows.zip
+          fail_on_unmatched_files: true
           make_latest: true

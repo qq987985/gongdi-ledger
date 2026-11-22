@@ -44,7 +44,7 @@ export function ExpenseEditor({
   onCancel: () => void;
   /** 返回 false = 这次没存下去（只读账号被拦下）。此时**不许**复位脏标记 */
   onSave: (row: any) => void | boolean;
-  onDelete: () => void;
+  onDelete?: () => void;
   onPrintSingle: (row: any) => void;
   onManagePayout: (id: string) => void;
   isCurrent: () => boolean;
@@ -148,7 +148,7 @@ export function ExpenseEditor({
           <h2 className="font-semibold">{creating ? "新增报销" : c.name || "编辑报销"}</h2>
           <div className="btn-row">
             <Badge tone={c.status === "已报销" ? "ok" : "warn"}>{c.status}</Badge>
-            {!creating ? (
+            {!creating && onDelete ? (
               <Button variant="danger" type="button" disabled={uploading} onClick={onDelete}>
                 删除
               </Button>

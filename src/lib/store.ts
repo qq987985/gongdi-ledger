@@ -33,6 +33,7 @@ import { LEDGER_SCHEMA_VERSION } from "./types";
 import type { Team } from "./types";
 import { mergeTeams, teamNameError } from "./teams";
 import { canApplyExpenseBatch } from "./expense-payout";
+import { ledgerBookStorage } from "./book-request";
 
 /**
  * 外部输入数值（表单 / Excel / 旧版持久化数据）统一入口：
@@ -825,7 +826,7 @@ export const useApp = create<AppStore>()(
       version: 11,
       skipHydration: true,
       storage: createJSONStorage(() =>
-        typeof window === "undefined" ? emptyStorage : localStorage,
+        typeof window === "undefined" ? emptyStorage : ledgerBookStorage,
       ),
       migrate: (persisted, _version) => {
         // 旧版 localStorage 里的数据也是「外部输入」：同样容错解析 + 留痕

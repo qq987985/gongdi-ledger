@@ -125,7 +125,7 @@ test("内部空月份保留计算零值但标为无记录，展示不能据此�
   }
 });
 
-test("历史负出勤或负加班的金额仍有解释，不改变有内容/自动范围口径", () => {
+test("历史负出勤或负加班纳入自动查询范围，年度有内容口径保持原样", () => {
   for (const values of [{ days: -1, otHours: 0 }, { days: 0, otHours: -8 }]) {
     const a = attendance({ ...values, allowance: 0, deduction: 0 });
     const result = buildQueryResults({ people: [person()], attendance: [a], payments: [], range })[0];
@@ -138,7 +138,10 @@ test("历史负出勤或负加班的金额仍有解释，不改变有内容/自�
     assert.equal(slips.length, 1, "真实负数考勤也必须生成工资条");
     assert.deepEqual(slips[0].months, [month]);
     assert.equal(slips[0].total, month.pay);
-    assert.equal(queryAvailableDates({ people: [person()], attendance: [a], payments: [], scope: "person", content: "wage", name: "甲" }), null);
+    assert.deepEqual(queryAvailableDates({ people: [person()], attendance: [a], payments: [], scope: "person", content: "wage", name: "甲" }), {
+      from: { year: 2026, month: 7, day: 1 },
+      to: { year: 2026, month: 7, day: 31 },
+    });
   }
 });
 

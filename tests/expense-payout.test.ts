@@ -60,24 +60,24 @@ test("旧批次混合状态、账户与凭证不一致可见，不伪装为完�
 });
 
 test("打开下一批从零初始化：空字段不沿用上批账户、日期或收款状态", () => {
-  const old = expensePayoutDraft([row("a", { status: "已报销", forWhom: "旧收款人", payBank: "旧银行", payCardNo: "旧卡号", payoutDate: "2026-11-20" })], today);
+  const old = expensePayoutDraft([row("a", { status: "已报销", forWhom: "旧收款人", payBank: "旧银行", payCardNo: "旧卡号", payoutDate: "2026-11-20" })]);
   assert.equal(old.payBank, "旧银行");
-  const fresh = expensePayoutDraft([row("b")], today);
+  const fresh = expensePayoutDraft([row("b")]);
   assert.deepEqual(fresh, { claimant: "合成甲", forWhom: "合成甲", payBank: "", payCardNo: "", payoutMethod: "转账", payoutDate: "", status: "未报销" });
-  assert.deepEqual(expensePayoutDraft([], today), { claimant: "", forWhom: "", payBank: "", payCardNo: "", payoutMethod: "转账", payoutDate: "", status: "未报销" });
+  assert.deepEqual(expensePayoutDraft([]), { claimant: "", forWhom: "", payBank: "", payCardNo: "", payoutMethod: "转账", payoutDate: "", status: "未报销" });
 });
 
 test("账户完整元组有冲突就清空，不能从两张不同卡拼出一个收款账户", () => {
-  const value = expensePayoutDraft([row("a", { forWhom: "收款甲", payBank: "银行甲", payCardNo: "111" }), row("b", { forWhom: "收款甲", payBank: "银行乙", payCardNo: "222" })], today);
+  const value = expensePayoutDraft([row("a", { forWhom: "收款甲", payBank: "银行甲", payCardNo: "111" }), row("b", { forWhom: "收款甲", payBank: "银行乙", payCardNo: "222" })]);
   assert.equal(value.forWhom, "合成甲");
   assert.equal(value.payBank, "");
   assert.equal(value.payCardNo, "");
-  const unnamed = expensePayoutDraft([row("c", { payBank: "未知持卡人的银行", payCardNo: "333" })], today);
+  const unnamed = expensePayoutDraft([row("c", { payBank: "未知持卡人的银行", payCardNo: "333" })]);
   assert.equal(unnamed.forWhom, "合成甲");
   assert.equal(unnamed.payBank, "", "不能把缺收款人的旧卡号拼给默认报销人");
   assert.equal(unnamed.payCardNo, "");
-  const paid = expensePayoutDraft([row("a", { status: "已报销", payoutDate: "2026-02-31" })], today);
-  assert.equal(paid.payoutDate, today);
+  const paid = expensePayoutDraft([row("a", { status: "已报销", payoutDate: "2026-02-31" })]);
+  assert.equal(paid.payoutDate, "", "无效历史日期不能默认成今天");
 });
 
 test("合并不改0金额、数量、单价、购买凭证与未知兼容字段，不覆盖每笔原报销人", () => {
@@ -92,9 +92,19 @@ test("合并不改0金额、数量、单价、购买凭证与未知兼容字段�
   assert.deepEqual(all.map((r) => r.payoutId), ["", "", ""]);
 });
 
+test("旧到账日期回填优先使用已有记录，日期冲突留空，补回单保留另有登记日期", () => {
+  const legacy = row("a", { status: "已报销", payoutDate: "", reimbursedAt: "2026-10-11" });
+  assert.equal(expensePayoutDraft([legacy]).payoutDate, "2026-10-11");
+  const other = row("b", { status: "已报销", payoutDate: "2026-11-02" });
+  assert.equal(expensePayoutDraft([legacy, other]).payoutDate, "");
+  const recordedLater = { ...legacy, payoutDate: "2026-10-10" };
+  const result = plan([recordedLater], { draft: draft({ payoutDate: "2026-10-10" }) });
+  assert.equal(result.after[0].reimbursedAt, "2026-10-11");
+});
+
 test("各笔已有报销人时允许多人合批，无需强行填一个共同报销人", () => {
   const all = [row("a", { claimant: "甲" }), row("b", { claimant: "乙" })];
-  assert.equal(expensePayoutDraft(all, today).claimant, "");
+  assert.equal(expensePayoutDraft(all).claimant, "");
   assert.deepEqual(plan(all, { draft: draft({ claimant: "" }) }).after.map((r) => r.claimant), ["甲", "乙"]);
   assert.throws(() => plan([row("a", { claimant: "" })], { draft: draft({ claimant: "" }) }), /补填报销人/);
 });

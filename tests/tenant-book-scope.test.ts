@@ -192,3 +192,35 @@ test("A1：重新成为成员后，同一 cookie 立刻又能读写（提示可�
   assert.equal(r.status, 200, "重新加回成员就应恢复，不需要改代码/换 cookie");
   assert.equal(((await r.json()) as { people?: { name: string }[] }).people?.[0]?.name, "COPY1-人");
 });
+
+test("账号或台账预期与当前会话不一致时，写入口在读取请求体前停止", async () => {
+  const before = await Promise.all([ledgerFingerprint("default"), ledgerFingerprint(book2)]);
+  for (const [header, staleValue] of [["x-expected-book", "default"], ["x-expected-user", "admin"]]) {
+    const request = new Request("http://local/api/ledger", {
+      method: "PUT",
+      headers: { cookie: memberCookie, [header]: staleValue },
+      body: "这里是未读取的请求体",
+    });
+    const response = await handlers.PUT({ request });
+    assert.equal(response.status, 412);
+    assert.equal((await response.json()).contextChanged, true);
+    assert.equal(request.bodyUsed, false);
+  }
+  const accepted = await handlers.GET({ request: new Request("http://local/api/ledger", {
+    headers: { cookie: memberCookie, "x-expected-book": book2, "x-expected-user": memberId },
+  }) });
+  assert.equal(accepted.status, 200);
+  assert.equal((await accepted.json()).people[0].name, "COPY1-人");
+  assert.deepEqual(await Promise.all([ledgerFingerprint("default"), ledgerFingerprint(book2)]), before);
+});
+
+test("旧标签的账户操作携带旧会话预期时不会切换当前账号的台账", async () => {
+  const response = await A.handleAuthPost(new Request("http://local/api/auth", {
+    method: "POST",
+    headers: { "content-type": "application/json", cookie: memberCookie, "x-expected-book": "default", "x-expected-user": memberId },
+    body: JSON.stringify({ op: "useBook", id: "default" }),
+  }));
+  assert.equal(response.status, 412);
+  assert.equal((await response.json()).contextChanged, true);
+  assert.equal(response.headers.has("set-cookie"), false);
+});

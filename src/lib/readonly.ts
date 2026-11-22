@@ -13,6 +13,7 @@
  * 唯一实现，页面与守卫测试都引用这里（test/readonly.test.ts + tests/ui-guards.test.ts）。
  */
 import { toast } from "sonner";
+import { bookChanging } from "./book-request";
 import { canManageLedger, hasPerm, livePerms, permLabel } from "./perms";
 
 /** 这次改动能不能真的保存到服务器（不能 = 只读，改了也白改） */
@@ -34,6 +35,10 @@ export function isReadOnlyAccount(): boolean {
  * @param what 给用户看的动作名（如「人员 新增/修改」），用来解释缺哪一项权限
  */
 export function blockedWrite(perm: string, what: string): boolean {
+  if (bookChanging()) {
+    toast.error("正在切换台账，请等当前台账加载完成再修改。");
+    return true;
+  }
   if (canSaveToServer(perm)) return false;
   toast.error(`你是只读账号（缺「${what}」权限），改动不会保存。请联系管理员开通权限。`);
   return true;

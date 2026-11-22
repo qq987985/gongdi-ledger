@@ -7,12 +7,14 @@ import { authOp, authStatus, gateUnlocked, lockGate } from "~/lib/auth";
 import { can, NAV_PERM, setLivePerms, subscribePerms } from "~/lib/perms";
 import { useApp } from "~/lib/store";
 import { setNasEnabled } from "~/lib/nas-flag";
+import { bindBookRequest } from "~/lib/book-request";
 import { APP_NAME, NAV, TABS } from "./shell/nav";
 import { Brand, NavLink } from "./shell/brand";
 import { BookSwitcher } from "./shell/book-switcher";
 import { YearSwitcher } from "./shell/year-switcher";
 import { VersionLog } from "./shell/version-log";
 import { SyncUnsyncedBanner } from "./shell/sync-banner";
+import { LedgerUndoBar } from "./shell/ledger-undo-bar";
 import { AcctLogin, BrokenAccountsScreen, LoginScreen, NoBookScreen, SetupScreen } from "./shell/screens";
 
 function WhoCard({ who }: { who: { name: string; username: string; role: string } }) {
@@ -63,6 +65,7 @@ export function AppShell() {
       if (stale()) return;
       // auth 返回的是已校验的明确模式；必须先设置模式，再挂载任何业务组件。
       setNasEnabled(s.persist);
+      if (!s.persist || !s.user || !s.bookId) bindBookRequest("", "");
       setAcct(String(s.user?.name || s.user?.username || ""));
       setWho(s.user ? { name: String(s.user.name), username: String(s.user.username), role: String(s.user.role) } : null);
       setLivePerms(s.persist ? s.perms || [] : ["*"]);
@@ -135,14 +138,19 @@ export function AppShell() {
       refreshAttempt.current += 1;
       void import("~/lib/nas-sync").then(async (m) => {
         m.pauseNasSync();
-        await authOp("logout").catch(() => {}).finally(() => {
+        try {
+          await authOp("logout");
           lockGate();
           // 退出登录就把本机这份台账清掉：下一个在这台机器上登录的账号
           // 不能看到上一个账号的人员/工资数字（A 组报告第 30 项）
           m.dropLocalLedger("退出登录");
+          bindBookRequest("", "");
           setGate("login");
           toast.success("已退出登录");
-        });
+        } catch (error) {
+          m.resumeNasSync();
+          toast.error(error instanceof Error ? error.message : "退出登录失败，请重试。");
+        }
       });
       return;
     }
@@ -273,6 +281,7 @@ export function AppShell() {
           {/* 「有改动没存到服务器」时持续显示（B2）：全应用只挂这一处，失败一次就出现，
               保存成功 / 换账号换台账自动收掉；打印态不印（组件内 no-print） */}
           <SyncUnsyncedBanner />
+          <LedgerUndoBar />
           {/* 手机端底部有一条 fixed 导航（min-h-12 + 安全区）：主内容必须留出等高下内边距，
               否则最后一行内容会永久压在导航下面点不到（1.8.4 移动端复测实测） */}
           <main className="mx-auto w-full max-w-7xl px-3 pt-4 pb-20 md:px-8 md:pt-6 md:pb-6">

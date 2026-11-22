@@ -219,9 +219,9 @@ export function paymentKey(p: { owner: string; date?: string; amount: number; re
   return [p.owner, keyDate(p.date), p.amount || 0, receiverOf({ owner: p.owner || "", receiver: p.receiver || "" })].join("\u0001");
 }
 
-/** 报销去重键：项目 + 日期（规范化）+ 金额 + 报销人 */
-export function expenseKey(e: { name: string; date?: string; period?: string; amount: number; claimant?: string }): string {
-  return [e.name, keyDate(e.date || e.period), e.amount || 0, e.claimant || ""].join("\u0001");
+/** 无编号旧报销的匹配键。购买日期可空，年度仍须区分。 */
+export function expenseKey(e: Pick<Expense, "year" | "name" | "date" | "period" | "amount" | "claimant">): string {
+  return JSON.stringify([e.year, e.name.trim(), keyDate(e.date || e.period), e.amount || 0, (e.claimant || "").trim()]);
 }
 
 export interface MergeResult<T> {
@@ -307,7 +307,38 @@ export function mergePayments(existing: Payment[], incoming: Payment[]): MergeRe
 }
 
 export function mergeExpenses(existing: Expense[], incoming: Expense[]): MergeResult<Expense> {
-  return mergeUnique(existing, incoming, expenseKey);
+  const incomingIds = new Set(incoming.map((row) => row.id).filter(Boolean));
+  const occupiedIds = new Set(existing.map((row) => row.id).filter(Boolean));
+  const available = new Map<string, number>();
+  for (const row of existing) {
+    // 已按编号匹配的明细，不能再拿来抵扣另一条无编号费用。
+    if (incomingIds.has(row.id)) continue;
+    const key = expenseKey(row);
+    available.set(key, (available.get(key) || 0) + 1);
+  }
+
+  const merged = [...existing];
+  let skipped = 0;
+  for (const row of incoming) {
+    if (row.id) {
+      if (occupiedIds.has(row.id)) {
+        skipped++;
+        continue;
+      }
+      occupiedIds.add(row.id);
+      merged.push(row);
+      continue;
+    }
+    const key = expenseKey(row);
+    const count = available.get(key) || 0;
+    if (count > 0) {
+      available.set(key, count - 1);
+      skipped++;
+    } else {
+      merged.push({ ...row, id: uid() });
+    }
+  }
+  return { merged, added: merged.length - existing.length, skipped };
 }
 
 /* ───────────── 考勤导入：按 姓名+年+月 精确跳过冲突行 ───────────── */

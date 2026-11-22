@@ -211,7 +211,7 @@ test("第 7 项：备份必须有保留策略（saveBackup 调 pruneBackups + �
   assert.match(nas, /export function isManagedBackupFile/, "必须只删自己生成的文件名形状");
   assert.match(nas, /export async function pruneBackups/, "必须有清理实现");
   const save = nas.slice(nas.indexOf("export async function saveBackup"), nas.indexOf("export async function listBookIds"));
-  assert.match(save, /await pruneBackups\(\)/, "saveBackup 写完必须清理旧备份");
+  assert.match(save, /await pruneBackups\(id, backupKeepCount\(\), filename\)/, "saveBackup 写完必须清理同册的旧备份并保留刚写好的历史文件");
 
   const health = stripComments(await src("src/routes/api/health.ts"));
   assert.match(health, /backupKeep/, "/api/health 要回 backupKeep 给设置页");

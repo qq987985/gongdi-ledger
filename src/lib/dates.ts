@@ -163,7 +163,7 @@ export function confirmRemoveYear(y: number, filledMonths: number): boolean {
   if (typeof window === "undefined") return false;
   if (
     !window.confirm(
-      `删除 ${y} 年？\n\n会删除：${y} 年 1–12 月考勤（已录 ${filledMonths} 个月）\n不会删除：人员名单、照片、发放记录、其他年份\n\n至少保留一年。删除后不能撤销。`,
+      `删除 ${y} 年？\n\n会删除：${y} 年 1–12 月考勤（已录 ${filledMonths} 个月）\n不会删除：人员名单、照片、发放记录、其他年份\n\n至少保留一年。删除后可在页面上方撤销。`,
     )
   )
     return false;

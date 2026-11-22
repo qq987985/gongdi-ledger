@@ -133,6 +133,9 @@ test("发版：Release 挂的 zip 名必须与 win/pack.sh 真正写出的名字
   for (const rel of workflows) {
     const src = read(rel);
     assert.match(src, /bash win\/pack\.sh/, rel + " 仍必须由 win/pack.sh 打包（粘贴别贴错文件）");
+    assert.match(src, /test -s gongdi-windows\.zip/, `${rel} 必须在发布前确认 ZIP 非空`);
+    assert.match(src, /fail_on_unmatched_files: true/, `${rel} 附件缺失必须让发布失败`);
+    assert.match(src, /for file in VERSION\.txt app\/VERSION\.txt;/, `${rel} 必须核验包内两个版本文件`);
     const attached = src.match(/files:\s*([A-Za-z0-9._-]+\.zip)/)?.[1];
     assert.equal(
       attached,

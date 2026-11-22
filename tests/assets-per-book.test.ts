@@ -165,6 +165,28 @@ test("B9：共享文件不被清（别的 id 指针还指着它）", async () =>
   assert.equal(await inBook("bookA", async () => (await A.findDoc("s2", "contract"))?.buf.toString()), "自己的");
 });
 
+test("同册同时上传同名回单分别保留，对照另一册可使用原文件名", async () => {
+  const [first, second, separate] = await Promise.all([
+    inBook("bookA", () => A.saveDoc("payment-a", "payout", Buffer.from("第一批回单"), "合同回单.pdf")),
+    inBook("bookA", () => A.saveDoc("payment-b", "payout", Buffer.from("第二批回单"), "合同回单.pdf")),
+    inBook("bookB", () => A.saveDoc("payment-a", "payout", Buffer.from("另一册回单"), "合同回单.pdf")),
+  ]);
+  assert.deepEqual(new Set([first, second]), new Set(["合同回单.pdf", "合同回单-2.pdf"]));
+  assert.equal(separate, "合同回单.pdf");
+  for (const [book, id, expected, filename] of [
+    ["bookA", "payment-a", "第一批回单", first],
+    ["bookA", "payment-b", "第二批回单", second],
+    ["bookB", "payment-a", "另一册回单", separate],
+  ]) {
+    const hit = await inBook(book, () => A.findDoc(id, "payout"));
+    assert.equal(hit?.fileName, filename);
+    assert.equal(hit?.buf.toString(), expected);
+  }
+  await inBook("bookA", () => A.removeDocFile("payment-a", "payout"));
+  assert.equal(await inBook("bookA", () => A.findDoc("payment-a", "payout")), null);
+  assert.equal((await inBook("bookA", () => A.findDoc("payment-b", "payout")))?.buf.toString(), "第二批回单");
+});
+
 /** 源码守卫：saveDoc 必须是「rename 就位 → 写指针 → 清旧」，顺序一换，崩溃窗口就会两头空 */
 test("B9 守卫：saveDoc 里 rename 必须先于 sweepDocFiles", async () => {
   const src = await readFile(fileURLToPath(new URL("../src/lib/assets.server.ts", import.meta.url)), "utf8");

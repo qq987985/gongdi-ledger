@@ -8,7 +8,7 @@ import {
   readBookMeta,
   writeBookMeta,
 } from "./nas-fs.server";
-import { dataDir, persistOn, runWithBook } from "./paths.server";
+import { dataDir, persistOn, runWithBook, safeBookId } from "./paths.server";
 import { ALL_PERMS, PRESETS, canWriteLedger, canManageLedger, hasPerm, type NeedId } from "./perms";
 import { maxOwnedBooks, ownedBookCount, ownedBooksLimitMessage } from "./book-quota";
 import { logServer } from "./log.server";
@@ -155,25 +155,45 @@ export function accountsUnreadable(): boolean {
 export const ACCOUNTS_BROKEN_MSG =
   "服务器上的账户数据（data/accounts/accounts.json）读取失败，已停止自动修复与初始化，避免覆盖现有账号。请从备份恢复该文件。";
 
-async function readFileShape(): Promise<AccountsFile> {
-  if (!persistOn()) return { users: [], books: [] };
-  accountsBroken = false;
+interface AccountsRead {
+  data: AccountsFile;
+  broken: boolean;
+  canonical: boolean;
+}
+
+interface AccountsSnapshot {
+  data: AccountsFile;
+  broken: boolean;
+  needsRepair: boolean;
+}
+
+async function readFileShape(): Promise<AccountsRead> {
+  const empty = { users: [], books: [] };
+  if (!persistOn()) return { data: empty, broken: false, canonical: true };
   for (const p of accountsPathCandidates()) {
     if (!existsSync(p)) continue;
     try {
       const raw = JSON.parse(await readFile(p, "utf8"));
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("账户库内容不是对象");
-      return { users: raw.users || [], books: (raw.books || []).map(normBook) };
+      const users = raw.users || [];
+      if (!Array.isArray(users)) throw new Error("账户列表不是数组");
+      const data = { users, books: (raw.books || []).map(normBook) };
+      return { data, broken: false, canonical: p === accountsPath() };
     } catch (err) {
-      accountsBroken = true;
       await logServer("error", "账户库读取失败：已停止自动修复", { path: p, error: String(err) });
-      return { users: [], books: [] };
+      return { data: empty, broken: true, canonical: false };
     }
   }
-  return { users: [], books: [] };
+  return { data: empty, broken: false, canonical: false };
 }
 
-let shapeQueue: Promise<void> = Promise.resolve();
+let accountQueue: Promise<void> = Promise.resolve();
+
+function withAccountTransaction<T>(run: () => Promise<T>): Promise<T> {
+  const next = accountQueue.then(run);
+  accountQueue = next.then(() => {}, () => {});
+  return next;
+}
 
 async function writeFileShapeNow(data: AccountsFile): Promise<void> {
   if (!persistOn()) return;
@@ -197,39 +217,35 @@ async function writeFileShapeNow(data: AccountsFile): Promise<void> {
     } catch {}
 }
 
-/** 账户库写入串行化：每个 auth 操作都会读改写一次，并发时否则会丢账号/丢 owner */
-function writeFileShape(data: AccountsFile): Promise<void> {
-  const run = () => writeFileShapeNow(data);
-  const next = shapeQueue.then(run, run);
-  shapeQueue = next.catch(() => {});
-  return next;
+async function inspectAccounts(): Promise<AccountsSnapshot> {
+  const { data, broken, canonical } = await readFileShape();
+  accountsBroken = broken;
+  // 坏库保持原样，任何自动修复都不能用空数据覆盖它。
+  if (broken || !persistOn()) return { data, broken, needsRepair: false };
+  const recovered = await recoverBooksFromDisk(data);
+  const missingMeta = recovered.books.some((book) => !existsSync(join(dataDir(), "books", safeBookId(book.id), "book.json")));
+  const needsRepair = !canonical || recovered !== data || missingMeta || data.users.some((user) => !user.tokenSalt);
+  return { data: recovered, broken, needsRepair };
+}
+
+/** 修复和业务变更共用交易队列。拿到队列后重读，普通读取无须等待活动写入。 */
+async function loadAccountsForWrite() {
+  const snapshot = await inspectAccounts();
+  if (snapshot.needsRepair) {
+    for (const user of snapshot.data.users) if (!user.tokenSalt) user.tokenSalt = randomBytes(16).toString("hex");
+    await writeFileShapeNow(snapshot.data);
+  }
+  if (!snapshot.broken && !snapshot.data.users.length) await logLegacyAccessHashNotice();
+  return snapshot;
+}
+
+async function loadAccounts() {
+  const snapshot = await inspectAccounts();
+  return snapshot.needsRepair ? withAccountTransaction(loadAccountsForWrite) : snapshot;
 }
 
 export async function ensureAccounts(): Promise<AccountsFile> {
-  let data = await readFileShape();
-  // 坏库：直接返回，不补 tokenSalt、不从旧台账造管理员、不写盘
-  if (accountsBroken) return { users: [], books: [] };
-  let salted = false;
-  for (const u of data.users)
-    if (!u.tokenSalt) {
-      u.tokenSalt = randomBytes(16).toString("hex");
-      salted = true;
-    }
-  if (salted) await writeFileShape(data);
-  // A3（1.8.14）：不再从旧台账的 accessHash 造管理员 —— 那个值是
-  // sha256("gongdi-ledger::" + 开机口令)，能读到台账的人就能拿它登录成管理员（CWE-916/759/522）。
-  // 现在一律要求显式创建管理员（前端 needSetup → 「创建管理员」），或走「已是旧 hash 的账号」的兼容登录；
-  // 这里只留一条可读日志，说明升级后为什么没有自动建号。
-  if (!data.users.length) await logLegacyAccessHashNotice();
-  const next = await recoverBooksFromDisk(data);
-  if ((persistOn() && !existsSync(accountsPath())) || JSON.stringify(data) !== JSON.stringify(next))
-    await writeFileShape(next);
-  else
-    for (const b of next.books)
-      try {
-        await writeBookMeta({ id: b.id, name: b.name, ownerId: b.ownerId || "" });
-      } catch {}
-  return next;
+  return (await loadAccounts()).data;
 }
 
 /**
@@ -304,7 +320,11 @@ function booksOf(user: UserRecord, all: BookRecord[]): BookRecord[] {
 }
 
 export async function resolveTenant(request: Request): Promise<Tenant> {
-  const data = await ensureAccounts();
+  const { data, broken } = await loadAccounts();
+  return tenantFromSnapshot(request, data, broken);
+}
+
+async function tenantFromSnapshot(request: Request, data: AccountsFile, broken: boolean): Promise<Tenant> {
   const c = cookies(request);
   const userId = request.headers.get("x-user") || c.gongdi_u || "";
   const token = request.headers.get("x-token") || c.gongdi_t || "";
@@ -319,8 +339,8 @@ export async function resolveTenant(request: Request): Promise<Tenant> {
   const book = requestedBook ? explicit : mine[0] || null;
   const perms = ok && user ? permsOf(user, book) : [];
   return {
-    needSetup: !accountsBroken && data.users.length === 0,
-    broken: accountsBroken,
+    needSetup: !broken && data.users.length === 0,
+    broken,
     user: ok ? user : null,
     bookId: book?.id || "",
     book,
@@ -329,6 +349,14 @@ export async function resolveTenant(request: Request): Promise<Tenant> {
     all: data,
     bookDenied: Boolean(ok && user && requestedBook && !explicit),
   };
+}
+
+/** 预期身份只约束已解析的会话，不能替代既有授权或决定操作台账。 */
+function rejectContextChange(request: Request, tenant: Tenant): Response | null {
+  const bookId = request.headers.get("x-expected-book");
+  const userId = request.headers.get("x-expected-user");
+  if ((bookId === null || bookId === tenant.bookId) && (userId === null || userId === tenant.user?.id)) return null;
+  return Response.json({ error: "当前账号或台账已在其他页面切换，请重新打开当前台账。", contextChanged: true }, { status: 412 });
 }
 
 function cookieHeaders(user: UserRecord, bookId: string, token: string): string[] {
@@ -401,15 +429,8 @@ export async function auditTenantDelete(
   }
 }
 
-export async function handleAuthPost(request: Request): Promise<Response> {
-  // 非 JSON / 空 body 以前会抛到框架层变成 500（未登录也能打出 500）——那只是客户端发错了，400
-  let raw: Record<string, unknown>;
-  try {
-    raw = (await request.json()) as Record<string, unknown>;
-  } catch {
-    return Response.json({ error: "请求体不是合法 JSON" }, { status: 400 });
-  }
-  const body = {
+function authOperationBody(raw: Record<string, unknown>) {
+  return {
     op: String(raw.op || ""),
     id: String(raw.id || ""),
     name: String(raw.name || ""),
@@ -423,10 +444,32 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     joinCurrent: String(raw.joinCurrent || ""),
     disabled: String(raw.disabled || ""),
   };
+}
+
+export async function handleAuthPost(request: Request): Promise<Response> {
+  // 非 JSON / 空 body 以前会抛到框架层变成 500（未登录也能打出 500）——那只是客户端发错了，400
+  let raw: Record<string, unknown>;
+  try {
+    const value: unknown = await request.json();
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("请求体不是对象");
+    raw = value as Record<string, unknown>;
+  } catch {
+    return Response.json({ error: "请求体不是合法 JSON" }, { status: 400 });
+  }
+  const body = authOperationBody(raw);
+  const run = (snapshot: AccountsSnapshot) => handleAccountOperation(request, body, snapshot);
+  if (body.op === "logout" || body.op === "useBook") return run(await loadAccounts());
+  return withAccountTransaction(async () => run(await loadAccountsForWrite()));
+}
+
+async function handleAccountOperation(
+  request: Request,
+  body: ReturnType<typeof authOperationBody>,
+  { data, broken }: AccountsSnapshot,
+): Promise<Response> {
   const op = body.op;
-  const data = await ensureAccounts();
   // 账户库损坏：一律拒绝。否则 setup 会看到 users=[] 并「初始化管理员」，把真库覆盖掉
-  if (accountsUnreadable()) return Response.json({ error: ACCOUNTS_BROKEN_MSG, broken: true }, { status: 503 });
+  if (broken) return Response.json({ error: ACCOUNTS_BROKEN_MSG, broken: true }, { status: 503 });
   if (op === "setup") {
     if (data.users.length) return Response.json({ error: "已有账户" }, { status: 400 });
     const username = (body.username || "admin").trim().toLowerCase();
@@ -441,7 +484,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
           return { ...b, ownerId, members: b.members?.length ? b.members : [{ userId: ownerId, perms: ["*"] }] };
         })
       : [{ id: "default", name: "默认台账", ownerId: user.id, members: [{ userId: user.id, perms: ["*"] }] }];
-    await writeFileShape({ users: [user], books });
+    await writeFileShapeNow({ users: [user], books });
     const token = await sessionToken(user);
     await logAuth(books[0].id, user, "创建管理员", username, "账户");
     return jsonWithCookies(
@@ -465,7 +508,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     if (user.hash && !user.hash.startsWith("scrypt$")) {
       user.hash = scryptHash(password);
       data.users = data.users.map((u) => (u.id === user.id ? user : u));
-      await writeFileShape(data);
+      await writeFileShapeNow(data);
     }
     const books = booksOf(user, data.books);
     const token = await sessionToken(user);
@@ -492,12 +535,14 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     if (user.hash && !user.hash.startsWith("scrypt$")) {
       user.hash = scryptHash(password);
       data.users = data.users.map((u) => (u.id === user.id ? user : u));
-      await writeFileShape(data);
+      await writeFileShapeNow(data);
     }
     return Response.json({ ok: true, user: publicUser(user) });
   }
-  const tenant = await resolveTenant(request);
+  const tenant = await tenantFromSnapshot(request, data, broken);
   if (!tenant.user) return Response.json({ error: "请先登录" }, { status: 401 });
+  const contextChanged = rejectContextChange(request, tenant);
+  if (contextChanged) return contextChanged;
   const me = tenant.user;
   if (op === "logout") {
     await logAuth(tenant.bookId, me, "退出登录", "", "账户");
@@ -526,7 +571,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     }
     const book: BookRecord = { id: uid(), name, ownerId: me.id, members: [{ userId: me.id, perms: ["*"] }] };
     data.books.push(book);
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     const token = await sessionToken(me);
     const books = booksOf(me, data.books);
     await logAuth(book.id, me, "新建台账", book.name, "台账");
@@ -540,7 +585,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     if (!book || (me.role !== "admin" && book.ownerId !== me.id))
       return Response.json({ error: "不能改这套台账" }, { status: 403 });
     book.name = (body.name || "").trim() || book.name;
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(book.id, me, "改台账名称", book.name, "台账");
     return Response.json({ ok: true, books: booksOf(me, data.books) });
   }
@@ -553,7 +598,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     if (book.id === "default")
       return Response.json({ error: "默认台账请留着，里面是原来的数据" }, { status: 400 });
     data.books = data.books.filter((b) => b.id !== book.id);
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     const { removeBookDir } = await import("./nas-fs.server");
     await removeBookDir(book.id);
     const rest = booksOf(me, data.books);
@@ -571,7 +616,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     // 改密码刷新会话盐：所有设备重新登录，旧会话全部失效
     me.tokenSalt = randomBytes(16).toString("hex");
     data.users = data.users.map((u) => (u.id === me.id ? me : u));
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     const token = await sessionToken(me);
     await logAuth(tenant.bookId || "default", me, "修改自己的密码", "", "账户");
     return jsonWithCookies(
@@ -588,7 +633,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     target.hash = scryptHash(body.password);
     target.tokenSalt = randomBytes(16).toString("hex");
     data.users = data.users.map((u) => (u.id === target.id ? target : u));
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(tenant.bookId || "default", me, "重置他人密码", target.username, "账户");
     return Response.json({ ok: true, users: data.users.map(publicUser) });
   }
@@ -604,7 +649,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     target.username = username;
     target.name = name;
     data.users = data.users.map((u) => (u.id === target.id ? target : u));
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(tenant.bookId || "default", me, "改账户资料", `${name} ${username}`, "账户");
     return Response.json({ ok: true, users: data.users.map(publicUser) });
   }
@@ -618,7 +663,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
       return Response.json({ error: "至少留一个可用的管理员" }, { status: 400 });
     target.disabled = off;
     data.users = data.users.map((u) => (u.id === target.id ? target : u));
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(tenant.bookId || "default", me, off ? "停用账户" : "启用账户", target.username, "账户");
     return Response.json({ ok: true, users: data.users.map(publicUser) });
   }
@@ -652,7 +697,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
       book.members = (book.members || []).filter((m) => m.userId !== user.id);
       book.members.push({ userId: user.id, perms });
     }
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(
       tenant.bookId || "default",
       me,
@@ -681,7 +726,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     }));
     const drop = data.books.filter((b) => b.ownerId === target.id && b.id !== "default");
     data.books = data.books.filter((b) => b.ownerId !== target.id || b.id === "default");
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     const { removeBookDir } = await import("./nas-fs.server");
     for (const b of drop) await removeBookDir(b.id);
     return Response.json({ ok: true, users: data.users.map(publicUser) });
@@ -726,7 +771,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
     }
     book.members = (book.members || []).filter((m) => m.userId !== target.id);
     book.members.push({ userId: target.id, perms });
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(
       book.id,
       me,
@@ -745,7 +790,7 @@ export async function handleAuthPost(request: Request): Promise<Response> {
       return Response.json({ error: "只能管理自己的台账成员" }, { status: 403 });
     if (body.userId === book.ownerId) return Response.json({ error: "不能移除创建人" }, { status: 400 });
     book.members = (book.members || []).filter((m) => m.userId !== body.userId);
-    await writeFileShape(data);
+    await writeFileShapeNow(data);
     await logAuth(book.id, me, "移除成员", body.userId, "成员");
     return Response.json({ ok: true, books: booksOf(me, data.books), members: publicMembers(book, data.users) });
   }
@@ -806,6 +851,8 @@ export async function gateTenant(request: Request, need?: NeedSpec): Promise<Ten
       );
     return Response.json({ error: "还没有台账，请让管理员把你加入", noBook: true }, { status: 403 });
   }
+  const contextChanged = rejectContextChange(request, t);
+  if (contextChanged) return contextChanged;
   const denied = await permReject(request, t, need);
   if (denied) return denied;
   return t;

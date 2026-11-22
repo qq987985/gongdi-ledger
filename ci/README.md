@@ -83,8 +83,8 @@ CI 靠它在构建**之前**判断「这份 app/ 是不是当前源码构建出�
 ②（C4④）windows job 加了发版守卫
 `if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'`
 —— **推 main 只出 `latest` 镜像；打 `v*` tag 或网页手动触发才打包 + 发 Release**。
-`version` 步骤同时改成「打 tag 时以 tag 名为准」（`v1.8.14` → `1.8.14`），
-避免 tag 名与 `VERSION.txt` 首行不一致时把 Release 发到别的 tag 上。
+`version` 步骤校验标签与 `VERSION.txt` 首行一致。手动发布时如已有同名标签，还需匹配当前提交。
+发布前检查 ZIP 非空、可解包，且内外两层 `VERSION.txt` 与发布版本一致。
 贴上这份模板之后，下面 §2 说的「推一次文档就移动一次 Release」就不存在了 ——
 §2 保留原文当决策记录，**不用**再单独做一遍。
 

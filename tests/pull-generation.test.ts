@@ -34,9 +34,11 @@ const fakeLocalStorage = {
   },
 };
 let confirmAnswer = true;
+let failPullAfterConfirm = false;
 const confirmCalls: string[] = [];
 function fakeConfirm(message: string): boolean {
   confirmCalls.push(message);
+  if (failPullAfterConfirm) ledgerGetStatus = 503;
   return confirmAnswer;
 }
 // store 的 persist storage 在**模块求值时**看 `typeof window`，所以 window 必须在 import 之前就有
@@ -51,6 +53,7 @@ interface Call {
   method: string;
   body: any;
   signal?: AbortSignal;
+  revision?: string;
 }
 const calls: Call[] = [];
 /** 服务器 cookie 现在指着哪本册子（`useBook` 会改它） */
@@ -59,6 +62,8 @@ let currentBook = "A";
 const books: Record<string, any> = {};
 /** PUT 的返回码（G3 用：让它一直失败） */
 let putStatus = 200;
+let holdNextPut = false;
+let releasePut: (() => void) | undefined;
 /** ledger GET 的返回码（G1 用：让「切册后拉新册」失败，考「上一本的迟到响应会不会画回屏幕」） */
 let ledgerGetStatus = 200;
 /**
@@ -117,7 +122,7 @@ async function until(cond: () => boolean, what: string, ms = 1500): Promise<void
 async function stubFetch(url: unknown, init: RequestInit = {}): Promise<Response> {
   const method = String(init.method || "GET").toUpperCase();
   const body = typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-  calls.push({ url: String(url), method, body, signal: init.signal ?? undefined });
+  calls.push({ url: String(url), method, body, signal: init.signal ?? undefined, revision: new Headers(init.headers).get("if-match") ?? undefined });
   const u = String(url);
   if (u === "/api/health") return jsonResponse({ persist: true, ledgerGzip: false, backupKeep: 30 });
   if (u === "/api/ledger" && method === "GET") {
@@ -127,6 +132,10 @@ async function stubFetch(url: unknown, init: RequestInit = {}): Promise<Response
     return ledgerResponse(currentBook);
   }
   if (u === "/api/ledger" && method === "PUT") {
+    if (holdNextPut) {
+      holdNextPut = false;
+      await new Promise<void>((resolve) => { releasePut = resolve; });
+    }
     if (putStatus !== 200) return jsonResponse({ error: "服务器上的台账文件读取失败" }, putStatus);
     return new Response(JSON.stringify({ ok: true }), {
       status: 200,
@@ -221,11 +230,14 @@ beforeEach(async () => {
   calls.length = 0;
   confirmCalls.length = 0;
   confirmAnswer = true;
+  failPullAfterConfirm = false;
   putStatus = 200;
   ledgerGetStatus = 200;
   emptyLedger = false;
   holdLedger = false;
   heldLedger = [];
+  holdNextPut = false;
+  releasePut = undefined;
   ls.clear();
 });
 
@@ -233,6 +245,7 @@ async function seedA(): Promise<void> {
   books.A = { people: [p("A人员0"), p("A人员1"), p("A人员2")] };
   books.B = { people: [p("B人员0"), p("B人员1")] };
   currentBook = "A";
+  SYNC.setCacheOwner("u1", "A");
   useApp.getState().setAll({ ...emptyState(), people: books.A.people });
   await SYNC.pullNasLedger();
   calls.length = 0; // 只数这个用例自己发出去的请求
@@ -316,6 +329,7 @@ test("G1：新册这次拉起失败时，上一本的迟到响应也不许把它
 
   // 切到乙工地；乙工地这次拉取**失败**（网络/服务端故障）
   SYNC.invalidateInFlightPulls("切换到台账 B");
+  SYNC.setCacheOwner("u1", "B");
   SYNC.dropLocalLedger("切换到台账 B");
   currentBook = "B";
   holdLedger = false;
@@ -384,6 +398,50 @@ test("G3：推得上去时正常切册 —— 先 flush 再 useBook，然后清�
   assert.equal(names(useApp.getState().people), "B人员0,B人员1", "切完内存是新册的数据");
   await flush();
   assert.equal(cachedPeople(), "B人员0,B人员1", "本机缓存也跟着换成新册");
+});
+
+test("慢保存期间追加的改动不能被旧应答确认，切册前须完整保存", async () => {
+  await seedA();
+  holdNextPut = true;
+  useApp.getState().upsertPerson(p("第一次编辑"));
+  const first = SYNC.pushNasLedger();
+  await until(() => !!releasePut, "第一份快照已发出");
+  useApp.getState().upsertPerson(p("随后编辑"));
+  releasePut?.();
+  await first;
+  assert.equal((await SYNC.switchBook("B")).status, "ok");
+  const puts = calls.filter((call) => call.url === "/api/ledger" && call.method === "PUT");
+  assert.equal(puts.length, 2);
+  assert.ok(!names(puts[0].body.people).includes("随后编辑"));
+  assert.ok(names(puts[1].body.people).includes("随后编辑"));
+  assert.ok(calls.indexOf(puts[1]) < calls.findIndex((call) => call.body?.op === "useBook"));
+});
+
+test("取消重新读取时保留本机原修订号，不以未接受的服务器快照作为写入依据", async () => {
+  await seedA();
+  useApp.getState().upsertPerson(p("本机新记录"));
+  confirmAnswer = false;
+  await SYNC.pullNasLedger();
+  assert.ok(confirmCalls.length, "有本机改动需询问是否覆盖");
+  await SYNC.pushNasLedger();
+  const write = calls.find((call) => call.url === "/api/ledger" && call.method === "PUT");
+  assert.equal(write?.revision, "rev-A-1");
+  assert.ok(names(write?.body.people).includes("本机新记录"));
+});
+
+test("放弃本机后的重拉若失败，保持未同步与原修订号", async () => {
+  await seedA();
+  useApp.getState().upsertPerson(p("等待保存的录入"));
+  putStatus = 409;
+  confirmAnswer = false;
+  failPullAfterConfirm = true;
+  await SYNC.pushNasLedger();
+  assert.ok(names(useApp.getState().people).includes("等待保存的录入"));
+  putStatus = 503;
+  assert.equal((await SYNC.flushPendingLedger()).status, "failed");
+  const writes = calls.filter((call) => call.url === "/api/ledger" && call.method === "PUT");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[1].revision, writes[0].revision);
 });
 
 test("G3：flushPendingLedger 的三种结果（没连服务器 / 没改动 / 推不上去）都能分辨", async () => {

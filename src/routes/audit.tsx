@@ -8,6 +8,7 @@ import { WideTable, usePager } from "~/components/wide-table";
 import { Need, useCan } from "~/components/can";
 import { fetchAudit, logOp } from "~/lib/audit";
 import { authStatus } from "~/lib/auth";
+import { bookFetch } from "~/lib/book-request";
 // B17（1.8.15）：改动前后值的反解与展示都走 lib/audit-diff.ts（唯一实现）——
 // 页面自己拼「改动前 → 改动后」会让格式分叉，反解就失效了
 import { detailPlain, parseDetail } from "~/lib/audit-diff";
@@ -178,7 +179,7 @@ function AuditPage() {
                   )
                 )
                   return;
-                const r = await fetch(`/api/audit?ids=${encodeURIComponent(selected.join(","))}`, {
+                const r = await bookFetch(`/api/audit?ids=${encodeURIComponent(selected.join(","))}`, {
                   method: "DELETE",
                   credentials: "include",
                 });
@@ -264,7 +265,7 @@ function AuditPage() {
                             size="sm"
                             type="button"
                             onClick={async () => {
-                              const r = await fetch("/api/audit", {
+                              const r = await bookFetch("/api/audit", {
                                 method: "PUT",
                                 credentials: "include",
                                 headers: { "content-type": "application/json" },
@@ -304,7 +305,7 @@ function AuditPage() {
                                 )
                               )
                                 return;
-                              const r = await fetch(`/api/audit?id=${encodeURIComponent(e.id)}`, { method: "DELETE", credentials: "include" });
+                              const r = await bookFetch(`/api/audit?id=${encodeURIComponent(e.id)}`, { method: "DELETE", credentials: "include" });
                               if (!r.ok) {
                                 toast.error(`删除失败（${r.status}）`);
                                 return;

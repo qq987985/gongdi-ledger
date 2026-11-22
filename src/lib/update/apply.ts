@@ -3,11 +3,13 @@
  * 从 update.server.ts 原样搬出，行为不变。
  */
 import { join } from "node:path";
-import { mkdir, rm, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { execFile, spawn } from "node:child_process";
+import { promisify } from "node:util";
 import { logServer } from "../log.server";
 import { dataDir } from "../paths.server";
-import { HELPER_NAME, REPO, SOCK, DEFAULT_IMAGE } from "./consts";
+import { HELPER_NAME, SOCK, DEFAULT_IMAGE } from "./consts";
 import { appendUpdateLog, readContainerLogs } from "./log";
 import {
   buildImageCandidates,
@@ -20,7 +22,7 @@ import {
   localVersion,
   portableHome,
 } from "./version";
-import { dockerReq, imageIdOf, pullImage, sameImageId, selfContainer, uniqueImages } from "./docker";
+import { dockerReq, imageIdOf, pullImage, sameImageId, selfContainer } from "./docker";
 import { UPDATER_SCRIPT } from "./updater-script";
 
 /**
@@ -181,87 +183,120 @@ async function applyDockerUpdate(): Promise<{ ok: boolean; error?: string; resta
   return { ok: true, restarting: true, imageVersion: pickedVersion };
 }
 
-async function applyWindowsUpdate(): Promise<{ ok: boolean; error?: string; restarting?: boolean; imageVersion?: string }> {
-  const home = portableHome();
-  if (!home) return { ok: false, error: "找不到 Windows 安装目录" };
-  const info = await checkUpdate();
-  if (!info.url) return { ok: false, error: info.hint || info.error || "没有 Windows 下载地址" };
-  const tmp = join(tmpdir(), "gongdi-upd");
-  await rm(tmp, { recursive: true, force: true });
-  await mkdir(tmp, { recursive: true });
-  const zipPath = join(tmp, "gongdi-windows.zip");
-  const urls = uniqueImages([
-    info.url,
-    `https://github.com/${REPO}/releases/latest/download/gongdi-windows.zip`,
-    `https://gh-proxy.com/https://github.com/${REPO}/releases/latest/download/gongdi-windows.zip`,
-    `https://ghfast.top/https://github.com/${REPO}/releases/latest/download/gongdi-windows.zip`,
-  ]);
-  let buf: Buffer | null = null;
+const execFileAsync = promisify(execFile);
+
+async function versionFile(path: string): Promise<string | null> {
+  try {
+    const info = await lstat(path);
+    if (!info.isFile() || info.size > 1024 * 1024) throw new Error("压缩包的版本文件无效");
+    return await readFile(path, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
+
+/** 先解到临时目录并确认实际要复制的目录，兼容根目录包与早期外包一层目录的包。 */
+export async function stageWindowsPackage(zip: string, unpack: string, expected: string): Promise<string> {
+  await mkdir(unpack, { recursive: true });
+  await execFileAsync("tar", ["-xf", zip, "-C", unpack], { timeout: 180000, windowsHide: true });
+  const children = (await readdir(unpack, { withFileTypes: true })).filter((dir) => dir.isDirectory());
+  const roots = [unpack, ...children.map((dir) => join(unpack, dir.name))];
+  const matches: string[] = [];
+  for (const root of roots) {
+    const launcher = await lstat(join(root, "app", "server", "index.mjs")).catch(() => null);
+    if (launcher?.isFile() && launcher.size > 0) matches.push(root);
+  }
+  if (matches.length !== 1) throw new Error("Windows 安装包缺少唯一的程序目录");
+  const source = matches[0];
+  const rootVersionPath = join(source, "VERSION.txt");
+  const rootVersion = await versionFile(rootVersionPath);
+  const appVersion = await versionFile(join(source, "app", "VERSION.txt"));
+  const versions = [rootVersion, appVersion].filter((version): version is string => version !== null);
+  if (!versions.length || versions.some((version) => version.split(/\r?\n/, 1)[0].trim() !== expected))
+    throw new Error(`Windows 安装包内版本与发布版本 ${expected} 不符`);
+  if (rootVersion === null && appVersion !== null) await writeFile(rootVersionPath, appVersion, "utf8");
+  return source;
+}
+
+async function prepareWindowsDownload(url: string, size: number, version: string, tmp: string): Promise<string> {
+  const zip = join(tmp, "gongdi-windows.zip");
+  const unpack = join(tmp, "out");
   let last = "下载失败";
-  for (const u of urls) {
+  for (const candidate of [url, `https://gh-proxy.com/${url}`, `https://ghfast.top/${url}`]) {
     try {
-      const res = await fetch(u, {
+      const res = await fetch(candidate, {
         headers: { "User-Agent": "gongdi-ledger", Accept: "application/octet-stream" },
         redirect: "follow",
         signal: AbortSignal.timeout(120000),
       });
-      if (!res.ok) {
-        last = `下载失败 ${res.status}`;
-        continue;
-      }
-      buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length > 1024) break;
-      last = "下载内容太小";
-      buf = null;
+      if (!res.ok) throw new Error(`下载失败 ${res.status}`);
+      const body = Buffer.from(await res.arrayBuffer());
+      if (body.length !== size) throw new Error("Windows 安装包大小与发布附件不符");
+      await writeFile(zip, body);
+      await rm(unpack, { recursive: true, force: true });
+      return await stageWindowsPackage(zip, unpack, version);
     } catch (e) {
       last = e instanceof Error ? e.message : String(e);
     }
   }
-  if (!buf) return { ok: false, error: last };
-  await writeFile(zipPath, buf);
+  throw new Error(last);
+}
+
+async function applyWindowsUpdate(): Promise<{ ok: boolean; error?: string; restarting?: boolean; imageVersion?: string }> {
+  const home = portableHome();
+  if (!home) return { ok: false, error: "找不到 Windows 安装目录" };
   try {
-    await stat(home);
+    if (!(await stat(home)).isDirectory()) throw new Error("安装目录不存在");
   } catch {
     return { ok: false, error: "安装目录不存在" };
   }
-  const { spawn } = await import("node:child_process");
   // 安装目录会被原样拼进 .bat（批处理对 & | < > ^ % ! 等字符是语法），路径里带这些字符会生成坏脚本。
   // 只防不转：把特殊字符的情況明确拒掉，比转义规则写错安全。
-  if (/[&|<>\r\n^%!@()"]/.test(home))
+  const invalidPath = /[&|<>\r\n^%!@()"]/;
+  if (invalidPath.test(home))
     return { ok: false, error: `安装目录含批处理特殊字符（& | < > ^ % ! " 等）：${home}。请把软件放到简单路径（如 D:\\gongdi）后再更新。` };
+  const info = await checkUpdate();
+  if (!info.canApply || !info.url || !info.size)
+    return { ok: false, error: info.hint || info.error || "没有比当前版本更新的 Windows 安装包" };
+  const tmp = await mkdtemp(join(tmpdir(), "gongdi-upd-"));
   const bat = join(home, "正在更新.bat");
-  const unpack = join(tmp, "out");
-  const script = `@echo off
+  let wroteScript = false;
+  try {
+    const source = await prepareWindowsDownload(info.url, info.size, info.remote, tmp);
+    if (invalidPath.test(source)) throw new Error("临时路径含批处理特殊字符，无法启动安装");
+    const script = `@echo off
+setlocal DisableDelayedExpansion
 chcp 65001 >nul
 cd /d "${home.replace(/"/g, "")}"
-timeout /t 2 /nobreak >nul
-if exist "${unpack}" rd /s /q "${unpack}"
-mkdir "${unpack}"
-tar -xf "${zipPath}" -C "${unpack}"
-if exist "${unpack}\\Windows解压即用" (
-  set SRC=${unpack}\\Windows解压即用
-) else if exist "${unpack}\\app" (
-  set SRC=${unpack}
-) else (
-  for /d %%D in ("${unpack}\\*") do set SRC=%%D
-)
-if not defined SRC set SRC=${unpack}
+ping 127.0.0.1 -n 7 >nul
+set "SRC=${source}"
 xcopy /E /Y /I "%SRC%\\app" "app\\" >nul
 if exist "%SRC%\\node\\node.exe" xcopy /E /Y /I "%SRC%\\node" "node\\" >nul
 if exist "%SRC%\\启动.bat" copy /Y "%SRC%\\启动.bat" "启动.bat" >nul
 if exist "%SRC%\\停止.bat" copy /Y "%SRC%\\停止.bat" "停止.bat" >nul
-if exist "%SRC%\\VERSION.txt" copy /Y "%SRC%\\VERSION.txt" "VERSION.txt" >nul
+copy /Y "%SRC%\\VERSION.txt" "VERSION.txt" >nul
+rd /s /q "${tmp}"
 start "" "%~dp0启动.bat"
 del /q "%~f0"
 `;
-  await writeFile(bat, script.replace(/\n/g, "\r\n"), "utf8");
-  await logServer("info", "开始 Windows 更新", { home, url: info.url });
-  await appendUpdateLog(`[应用] 开始更新（Windows）：下载 ${info.url}`);
-  spawn("cmd.exe", ["/c", bat], { detached: true, stdio: "ignore", cwd: home, windowsHide: false }).unref();
-  // 先让 HTTP 响应发回浏览器再退出：原来 800ms 就 process.exit，
-  // 响应常常还没落地 → 浏览器看到「网络中断」→ 误报「更新失败」，而更新其实已经开始。
-  setTimeout(() => process.exit(0), 4000);
-  return { ok: true, restarting: true };
+    await writeFile(bat, script.replace(/\n/g, "\r\n"), "utf8");
+    wroteScript = true;
+    await logServer("info", "开始 Windows 更新", { home, version: info.remote });
+    await appendUpdateLog(`[应用] 开始更新（Windows）：已验证安装包版本 ${info.remote}`);
+    await new Promise<void>((resolve, reject) => {
+      const command = spawn("cmd.exe", ["/c", bat], { detached: true, stdio: "ignore", cwd: home, windowsHide: false });
+      command.once("error", reject);
+      command.once("spawn", () => { command.unref(); resolve(); });
+    });
+    // 先让 HTTP 响应发回浏览器。批处理留出时间等本进程退出，再复制文件。
+    setTimeout(() => process.exit(0), 4000);
+    return { ok: true, restarting: true };
+  } catch (error) {
+    if (wroteScript) await rm(bat, { force: true }).catch(() => {});
+    await rm(tmp, { recursive: true, force: true }).catch(() => {});
+    return { ok: false, error: error instanceof Error ? error.message : "无法验证 Windows 安装包" };
+  }
 }
 
 export async function applyUpdate(): Promise<{ ok: boolean; error?: string; restarting?: boolean; imageVersion?: string }> {

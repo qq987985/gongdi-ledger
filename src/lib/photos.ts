@@ -1,5 +1,6 @@
 import { nasEnabled } from "./nas-flag";
 import { logOp } from "./audit";
+import { bookFetch } from "./book-request";
 
 const DB_NAME = "gongdi-photos";
 const STORE = "photos";
@@ -58,7 +59,7 @@ async function idbDel(name: string, kind: string): Promise<void> {
 export async function getPhoto(name: string, kind: string): Promise<string | null> {
   if (nasEnabled()) {
     try {
-      const r = await fetch(`/api/photo?name=${encodeURIComponent(name)}&kind=${kind}`, { credentials: "include" });
+      const r = await bookFetch(`/api/photo?name=${encodeURIComponent(name)}&kind=${kind}`, { credentials: "include" });
       if (!r.ok) return null;
       const j = await r.json();
       if (j.url) return j.url;
@@ -84,7 +85,7 @@ export async function setPhoto(name: string, kind: string, dataUrl: string): Pro
     await idbSet(name, kind, dataUrl);
     return;
   }
-  const r = await fetch("/api/photo", {
+  const r = await bookFetch("/api/photo", {
     method: "PUT",
     credentials: "include",
     headers: { "content-type": "application/json" },
@@ -100,7 +101,7 @@ export async function deletePhoto(name: string, kind: string): Promise<void> {
     await idbDel(name, kind);
     return;
   }
-  const r = await fetch(`/api/photo?name=${encodeURIComponent(name)}&kind=${kind}`, {
+  const r = await bookFetch(`/api/photo?name=${encodeURIComponent(name)}&kind=${kind}`, {
     method: "DELETE",
     credentials: "include",
   });
@@ -119,7 +120,7 @@ export async function listPhotoFlags(names: string[]): Promise<Record<string, Ph
   if (!names.length) return {};
   if (nasEnabled()) {
     try {
-      const r = await fetch("/api/photo-flags", {
+      const r = await bookFetch("/api/photo-flags", {
           method: "POST",
           credentials: "include",
           headers: { "content-type": "application/json" },
@@ -183,7 +184,7 @@ function extOf(dataUrl: string): string {
 }
 
 export async function scanPhotoFolder(names: string[]): Promise<any> {
-  const r = await fetch("/api/photo-scan", {
+  const r = await bookFetch("/api/photo-scan", {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },

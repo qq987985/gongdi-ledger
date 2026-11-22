@@ -26,7 +26,7 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
   const original = session.all.filter((row) => session.ids.includes(row.id));
   const existing = expensePayoutBatches(session.all).find((batch) => batch.id === session.editingId);
   const [ids, setIds] = React.useState(session.ids);
-  const [draft, setDraft] = React.useState(() => expensePayoutDraft(original, localToday()));
+  const [draft, setDraft] = React.useState(() => expensePayoutDraft(original));
   const [q, setQ] = React.useState("");
   const [candidateStatus, setCandidateStatus] = React.useState("未报销");
   const [showAdd, setShowAdd] = React.useState(!session.editingId && session.ids.length === 0);
@@ -37,12 +37,15 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
   const [explicitStatus, setExplicitStatus] = React.useState(false);
   const [error, setError] = React.useState("");
   const editedForm = React.useRef(false);
+  const dialogRef = React.useRef<HTMLElement>(null);
+  const errorRef = React.useRef<HTMLParagraphElement>(null);
+  const fileInputRef = React.useRef<HTMLInputElement>(null);
   const { markDirty, requestClose } = useGuardedClose(onClose);
   const rows = session.all.filter((row) => ids.includes(row.id));
   const total = expenseTotals(rows).amount;
   const missingClaimant = rows.filter((row) => !(row.claimant || "").trim()).length;
   const mixedStatus = rows.some((row) => row.status !== rows[0]?.status);
-  const requireStatusChoice = mixedStatus || !!existing?.issues.includes("收款日期不一致");
+  const requireStatusChoice = mixedStatus;
   const requireIssuesCheck = !!existing?.issues.some((issue) => !["收款状态不一致", "收款日期不一致"].includes(issue));
   const locked = new Set(existing?.rows.map((row) => row.id) || []);
   const candidates = session.all.filter((row) => !row.payoutId &&
@@ -62,13 +65,39 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
   const accountVisible = draft.status === "已报销" || showAccount;
 
   React.useEffect(() => {
-    if (!editedForm.current && !session.editingId) setDraft(expensePayoutDraft(rows, localToday()));
+    if (!editedForm.current && !session.editingId) setDraft(expensePayoutDraft(rows));
   }, [ids.join("|"), session.key]);
   React.useEffect(() => {
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape" && !busy) requestClose(); };
+    const opener = document.activeElement;
+    const dialog = dialogRef.current;
+    const close = dialog?.querySelector<HTMLButtonElement>("[data-payout-close]");
+    (close && !close.disabled ? close : dialog)?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+  React.useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const dialog = dialogRef.current;
+      if (!dialog || dialog.querySelector("[data-modal]")) return;
+      if (event.key === "Escape" && !busy) requestClose();
+      if (event.key !== "Tab") return;
+      const controls = [...dialog.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex='0']")]
+        .filter((control) => !control.matches(":disabled") && control.tabIndex >= 0 && control.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls.at(-1);
+      const active = document.activeElement;
+      if (!first || !dialog.contains(active) || (event.shiftKey ? active === first || active === dialog : active === last)) {
+        event.preventDefault();
+        (event.shiftKey ? last ?? dialog : first ?? dialog).focus();
+      }
+    };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [requestClose, busy]);
+  React.useEffect(() => {
+    if (error) errorRef.current?.focus({ preventScroll: true });
+  }, [error]);
   function patch<K extends keyof ExpensePayoutDraft>(key: K, value: ExpensePayoutDraft[K]) {
     editedForm.current = true; markDirty(); setError("");
     setDraft((previous) => ({ ...previous, [key]: value }));
@@ -80,7 +109,8 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
   }
   function selectStatus(status: ExpensePayoutDraft["status"]) {
     setExplicitStatus(true); editedForm.current = true; markDirty(); setError("");
-    setDraft((previous) => ({ ...previous, status, payoutDate: status === "已报销" ? previous.payoutDate || localToday() : "" }));
+    const dateFallback = rows.some((row) => row.status === "已报销") ? expensePayoutDraft(rows).payoutDate : localToday();
+    setDraft((previous) => ({ ...previous, status, payoutDate: status === "已报销" ? previous.payoutDate || dateFallback : "" }));
   }
   function toggle(id: string, checked: boolean) {
     if (!canEdit || busy || locked.has(id)) return;
@@ -98,10 +128,10 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
     catch (failure) { setError(failure instanceof Error ? failure.message : "操作失败，请核对当前批次。"); }
   }
   return <div className="fixed inset-0 z-50 flex items-end justify-center bg-ink/35 p-0 print:hidden md:items-center md:p-5" onClick={() => { if (!busy) requestClose(); }}>
-    <section role="dialog" aria-modal="true" aria-label="登记报销收款" className="flex max-h-[92dvh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border border-line bg-surface shadow-panel md:rounded-2xl" onClick={(event) => event.stopPropagation()}>
+    <section ref={dialogRef} tabIndex={-1} role="dialog" aria-modal="true" aria-label="登记报销收款" className="flex max-h-[92dvh] w-full max-w-5xl flex-col overflow-hidden rounded-t-2xl border border-line bg-surface shadow-panel md:rounded-2xl" onClick={(event) => event.stopPropagation()}>
       <header className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-line px-4 py-3 md:px-6">
         <div><h2 className="font-semibold">{existing ? "收款批次" : "登记报销收款"}</h2><p className="mt-1 text-xs text-muted">{existing ? "本批整批办理，原费用明细各自保留。" : "选好费用明细，再统一登记这一次收款。"}</p></div>
-        <div className="flex flex-wrap gap-2">{existing && canEdit ? <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void dissolve(false)}>解除本批合并</Button> : null}<Button type="button" variant="outline" size="sm" disabled={busy} onClick={requestClose}>关闭</Button></div>
+        <div className="flex flex-wrap gap-2">{existing && canEdit ? <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => void dissolve(false)}>解除本批合并</Button> : null}<Button data-payout-close type="button" variant="outline" size="sm" disabled={busy} onClick={requestClose}>关闭</Button></div>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-4 md:p-6">
         <div className="mb-5 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/30 bg-accent-soft p-4">
@@ -144,7 +174,7 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
               <Button type="button" variant={draft.status === "已报销" ? "default" : "outline"} aria-pressed={draft.status === "已报销"} disabled={!canEdit || busy} onClick={() => selectStatus("已报销")}>已收到报销款</Button>
             </div>
             <p className="text-xs text-muted">{draft.status === "未报销" ? "只选费用就能先保存为一批，收款资料可稍后补；收到款后再打开本批确认。" : "确认款项已收到后，整批记为已报销；这里仅登记，不执行银行转账。"}</p>
-            {requireStatusChoice && !explicitStatus ? <p role="alert" className="text-sm text-warn">所选明细的状态或收款日期不一致，请明确选择本次收款状态与日期。</p> : null}
+            {requireStatusChoice && !explicitStatus ? <p role="alert" className="text-sm text-warn">所选明细的收款状态不一致，请明确选择本次收款状态。</p> : null}
             {draft.status === "未报销" ? <Button type="button" variant="outline" size="sm" disabled={busy} aria-expanded={showAccount} onClick={() => setShowAccount(!showAccount)}>{showAccount ? "收起收款资料" : "提前填写收款资料（选填）"}</Button> : null}
             <fieldset disabled={!canEdit || busy} className={accountVisible ? "min-w-0 space-y-3" : "hidden"}>
               {missingClaimant ? <FormField label={`报销人（补齐 ${missingClaimant} 笔未填写的明细）`}><Input aria-label="报销人（补未填写的明细）" value={draft.claimant} onChange={(event) => patch("claimant", event.target.value)} placeholder="只补空白，不覆盖原报销人" /></FormField> : null}
@@ -162,8 +192,14 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
             <div className="space-y-2 rounded-xl border border-line p-3">
               <h4 className="text-sm font-medium">收款凭证（本批共用一张）</h4>
               {existing?.fileName && !clearFile ? <div className="flex flex-wrap items-center gap-2"><DocActions id={existing.id} kind="payout" fileName={existing.fileName} readOnly /><span className="break-all text-xs text-muted">{existing.fileName}</span>{canEdit ? <Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setClearFile(true); markDirty(); }}>不再关联原凭证</Button> : null}</div> : null}
-              {canEdit ? <><input aria-label="选择收款凭证" type="file" accept="image/*,.pdf" className="block w-full min-w-0 text-sm file:mr-3 file:rounded-md file:border-0 file:bg-accent-soft file:px-3 file:py-2 file:text-accent" disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] || null); markDirty(); setError(""); }} />
-                {file ? <div className="flex flex-wrap items-center gap-2 text-xs"><span className="break-all">待保存：{file.name}</span><Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => { setFile(null); markDirty(); }}>移除待上传凭证</Button></div> : null}
+              {canEdit ? <><input ref={fileInputRef} aria-label="选择收款凭证" type="file" accept="image/*,.pdf" className="block w-full min-w-0 text-sm file:mr-3 file:rounded-md file:border-0 file:bg-accent-soft file:px-3 file:py-2 file:text-accent" disabled={busy} onChange={(event) => { setFile(event.target.files?.[0] || null); markDirty(); setError(""); }} />
+                {file ? <div className="flex flex-wrap items-center gap-2 text-xs"><span className="break-all">待保存：{file.name}</span><Button type="button" variant="ghost" size="sm" disabled={busy} onClick={() => {
+                  setFile(null); markDirty(); setError("");
+                  if (fileInputRef.current) {
+                    fileInputRef.current.value = "";
+                    fileInputRef.current.focus();
+                  }
+                }}>移除待上传凭证</Button></div> : null}
                 <p className="text-xs text-muted">选文件不会立即修改单据；点击下方保存后才上传并关联整批。</p></> : !existing?.fileName ? <p className="text-xs text-muted">本批未关联共同收款凭证。</p> : null}
               {clearFile ? <p className="text-xs text-warn">保存后整批不再关联旧凭证，原文件保留。</p> : null}
             </div>
@@ -174,9 +210,9 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
           <p className="mt-1 text-xs leading-relaxed text-muted">本批已保存 {existing.rows.length} 笔，合计 ¥{money(existing.total)}。解除合并只取消批次关联；撤销收款会另外恢复未报销。原单据金额和购买凭证都保留，操作前会显示确认范围。</p>
           <p className="mt-3 text-xs leading-relaxed text-muted">已经被旧操作覆盖的原批次关系不能自动推断；需要准确恢复原分批时，请使用事故前的可靠台账备份。</p>
         </section> : null}
-        {error ? <p role="alert" className="mt-4 rounded-lg border border-danger/30 bg-danger/5 p-3 text-sm text-danger">{error}</p> : null}
       </div>
       <footer className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-t border-line bg-surface px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-6">
+        {error ? <p ref={errorRef} tabIndex={-1} role="alert" className="w-full max-h-24 overflow-y-auto break-words rounded-lg border border-danger/30 bg-danger/5 p-2 text-sm text-danger">{error}</p> : null}
         <p className="text-sm">{rows.length} 笔 · <strong className="tabular-nums">¥{money(total)}</strong></p>
         {canEdit ? <div className="flex flex-wrap gap-2">{existing ? <Button type="button" variant="danger" size="sm" disabled={busy} onClick={() => void dissolve(true)}>撤销本批收款</Button> : null}<Button type="button" disabled={busy || !ids.length || (requireStatusChoice && !explicitStatus) || (requireIssuesCheck && !checkedIssues)} onClick={() => void save()}>{busy ? "正在保存…" : draft.status === "已报销" ? "确认收款并保存" : "保存待收款批次"}</Button></div> : <span className="text-xs text-muted">只读查看，不可修改收款记录</span>}
       </footer>

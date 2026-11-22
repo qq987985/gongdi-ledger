@@ -11,7 +11,7 @@
 data/accounts/            登录账号、密码（scrypt 加盐）、台账名单、成员权限（accounts.json）
 data/books/<台账id>/      这一本台账的数字数据：ledger.json（人员/考勤/发放/合同/报销/保险）、
                           audit.json（操作记录）、book.json（台账名与创建人）
-data/backups/             Excel 备份（含最新「考勤表.xlsx」）
+data/backups/<bookId>/    本册 Excel 备份（含最新「考勤表.xlsx」）
 data/templates/           导入模板（运行时生成，不要传 GitHub）
 data/logs/                服务端日志：YYYY-MM-DD.log（按天）、update.log（一键更新现场）
 data/photos/              全部影像。1.7.3 起按台账隔离：

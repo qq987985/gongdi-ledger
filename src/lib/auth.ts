@@ -1,3 +1,5 @@
+import { bookFetch, captureBookRequest } from "./book-request";
+
 const SESSION_KEY = "gongdi-gate-session";
 const REMEMBER_KEY = "gongdi-gate-remember";
 
@@ -156,7 +158,9 @@ export async function authStatus(): Promise<AuthStatus> {
 }
 
 export async function authOp(op: string, extra: Record<string, unknown> = {}): Promise<any> {
-  const r = await fetch("/api/auth", {
+  const request = op === "setup" || op === "login" || op === "verify" ? fetch
+    : op === "logout" ? captureBookRequest(true) : bookFetch;
+  const r = await request("/api/auth", {
     method: "POST",
     credentials: "include",
     headers: { "content-type": "application/json" },

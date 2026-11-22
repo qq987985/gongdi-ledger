@@ -42,6 +42,15 @@ const validDate = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && parseD
 const joined = (values: string[]) => [...new Set(values.filter(Boolean))].join("、");
 const snapshot = (row: Expense): Expense => JSON.parse(JSON.stringify(row)) as Expense;
 
+/** 已报销旧数据可能只写了 reimbursedAt。采购时间不能用作到账时间。 */
+export function expenseReceiptDate(row: Expense): string {
+  return parseDateYmd(row.payoutDate) || parseDateYmd(row.reimbursedAt);
+}
+
+export function expenseReceiptDateChanges(rows: readonly Expense[], date: string): Expense[] {
+  return rows.filter((row) => row.status === "已报销" && expenseReceiptDate(row) !== date);
+}
+
 /** 只有原始 payoutId 相同才属于同批，不按姓名、日期、金额推测关系。 */
 export function expensePayoutBatches(expenses: readonly Expense[]): ExpensePayoutBatch[] {
   const groups = new Map<string, Expense[]>();
@@ -52,11 +61,12 @@ export function expensePayoutBatches(expenses: readonly Expense[]): ExpensePayou
     groups.set(row.payoutId, rows);
   }
   return [...groups].map(([id, rows]) => {
-    const dates = rows.map((row) => parseDateYmd(row.payoutDate) || parseDateYmd(row.reimbursedAt) || parseDateYmd(row.date) || parseDateYmd(row.period));
+    const dates = rows.map((row) => expenseReceiptDate(row) || parseDateYmd(row.date) || parseDateYmd(row.period));
     const status = rows.every((row) => row.status === rows[0].status) ? rows[0].status : "状态不一致";
     const issues: string[] = [];
     if (status === "状态不一致") issues.push("收款状态不一致");
-    for (const [field, label] of [["forWhom", "收款人"], ["payBank", "开户行"], ["payCardNo", "收款账户"], ["payoutDate", "收款日期"], ["payoutMethod", "收款方式"], ["payoutFileName", "收款凭证"]] as const) {
+    if (new Set(rows.filter((row) => row.status === "已报销").map(expenseReceiptDate)).size > 1) issues.push("收款日期不一致");
+    for (const [field, label] of [["forWhom", "收款人"], ["payBank", "开户行"], ["payCardNo", "收款账户"], ["payoutMethod", "收款方式"], ["payoutFileName", "收款凭证"]] as const) {
       if (new Set(rows.map((row) => text(row[field]))).size > 1) issues.push(`${label}不一致`);
     }
     return {
@@ -74,7 +84,7 @@ export function expensePayoutBatches(expenses: readonly Expense[]): ExpensePayou
 }
 
 /** 每次打开只取这批单据，不沿用上一次编辑的账户、日期或批次。 */
-export function expensePayoutDraft(rows: readonly Expense[], today: string): ExpensePayoutDraft {
+export function expensePayoutDraft(rows: readonly Expense[]): ExpensePayoutDraft {
   const claimant = common(rows, "claimant");
   const status = rows.length && rows.every((row) => row.status === "已报销") ? "已报销" : "未报销";
   const sameAccount = rows.length > 0 && rows.every((row) =>
@@ -82,14 +92,16 @@ export function expensePayoutDraft(rows: readonly Expense[], today: string): Exp
   );
   const forWhom = sameAccount ? common(rows, "forWhom") : "";
   const completeAccount = sameAccount && !!forWhom && !!common(rows, "payBank") && !!common(rows, "payCardNo");
-  const date = common(rows, "payoutDate");
+  const paidRows = rows.filter((row) => row.status === "已报销");
+  const firstPaidDate = paidRows.length ? expenseReceiptDate(paidRows[0]) : "";
+  const date = firstPaidDate && paidRows.every((row) => expenseReceiptDate(row) === firstPaidDate) ? firstPaidDate : "";
   return {
     claimant,
     forWhom: forWhom || claimant,
     payBank: completeAccount ? common(rows, "payBank") : "",
     payCardNo: completeAccount ? common(rows, "payCardNo") : "",
     payoutMethod: common(rows, "payoutMethod") || "转账",
-    payoutDate: status === "已报销" ? validDate(date) ? date : validDate(today) ? today : "" : "",
+    payoutDate: date,
     status,
   };
 }
@@ -150,7 +162,8 @@ export function planExpensePayout(args: {
       payAccount: [draft.payBank, draft.payCardNo].map(text).filter(Boolean).join(" "),
       payoutMethod: draft.payoutMethod,
       payoutDate: draft.status === "已报销" ? date : "",
-      reimbursedAt: draft.status === "已报销" ? date : "",
+      reimbursedAt: draft.status === "未报销" ? ""
+        : row.status === "已报销" && expenseReceiptDate(row) === date && text(row.reimbursedAt) ? row.reimbursedAt : date,
       status: draft.status,
       payoutId,
       payoutFileName: text(fileName),

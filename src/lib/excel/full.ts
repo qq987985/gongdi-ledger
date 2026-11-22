@@ -36,7 +36,7 @@ import {
   type Row,
 } from "./common";
 import { attFromRow } from "./attendance";
-import { expenseSheetAoa, rowToExpense } from "./expenses";
+import { expenseSheetAoa, parseExpenseWorksheet } from "./expenses";
 import { paymentSheetAoa, rowToPayment } from "./payments";
 import { peopleSheetAoa, rowToPerson } from "./people";
 import { buildContractWorkbook } from "./contracts";
@@ -55,6 +55,8 @@ export interface FullBookParse {
 export function parseFullAttendanceWorkbook(buf: ArrayBuffer | Uint8Array, fallbackYear: number): FullBookParse {
   const wb = readWb(buf);
   const year = detectWorkbookYear(wb, fallbackYear);
+  const expName = wb.SheetNames.find((n) => n.includes("报销"));
+  const expenses = expName ? parseExpenseWorksheet(wb.Sheets[expName], year) : [];
   const peopleName = wb.SheetNames.find((n) => n.includes("人员")) || wb.SheetNames[0];
   const people = sheetRecords(wb.Sheets[peopleName]).map(rowToPerson).filter((x): x is Person => Boolean(x));
   const teamSheet = wb.Sheets["班组列表"];
@@ -75,7 +77,6 @@ export function parseFullAttendanceWorkbook(buf: ArrayBuffer | Uint8Array, fallb
     }
   }
   const payName = wb.SheetNames.find((n) => n.includes("发放"));
-  const expName = wb.SheetNames.find((n) => n.includes("报销"));
   // 保险 sheet：整本备份/恢复（保单按保单号去重；成员挂回对应保单；组合险按保单号回填）
   const policies: InsurancePolicy[] = [];
   const members: InsuranceMember[] = [];
@@ -147,9 +148,7 @@ export function parseFullAttendanceWorkbook(buf: ArrayBuffer | Uint8Array, fallb
     payments: payName
       ? sheetRecords(wb.Sheets[payName]).map(rowToPayment).filter((x): x is Payment => x !== null)
       : [],
-    expenses: expName
-      ? sheetRecords(wb.Sheets[expName]).map((row) => rowToExpense(row, year)).filter((x): x is Expense => x !== null)
-      : [],
+    expenses,
     policies,
     members,
   };

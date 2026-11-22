@@ -457,28 +457,50 @@ export function ContractImport() {
 export function ExpenseImport() {
   const store = useApp();
   const [mode, setMode] = React.useState<ImportMode>("add");
-  const [preview, setPreview] = React.useState<{ rows: Expense[]; fileName: string; skipped: number } | null>(null);
+  const [preview, setPreview] = React.useState<{ rows: Expense[]; fileName: string; context: string; skipped: number } | null>(null);
+  const [error, setError] = React.useState("");
+  const selection = React.useRef(0);
+  const context = React.useSyncExternalStore(subscribeLedgerContext, ledgerContextSnapshot, () => null);
+  React.useEffect(() => {
+    setPreview(null);
+    setError("");
+  }, [context]);
+
   async function onFile(file: File) {
     if (!file) return;
-    // 导入写的是整本台账（服务端 ledger.manage）：只读/缺权限在这里就拦下、不许再写盘。
-    // 判据与文案的唯一实现是 lib/readonly.ts 的 blockedImport（别在每个入口各写一段）
     if (blockedImport()) return;
-    const rows = parseExpenseSheet(await file.arrayBuffer(), store.year);
-    if (!rows.length) {
-      toast.error("没有读到报销。需要「项目名称」列。");
-      return;
+    const snapshot = ledgerContextSnapshot();
+    if (snapshot === null) { toast.error("台账正在加载，请稍后重试"); return; }
+    const request = ++selection.current;
+    setPreview(null);
+    setError("");
+    setMode("add");
+    try {
+      const bytes = await file.arrayBuffer();
+      if (request !== selection.current || ledgerContextSnapshot() !== snapshot) return;
+      const current = useApp.getState();
+      const rows = parseExpenseSheet(bytes, current.year);
+      if (!rows.length) { setError("没有读到报销明细，请检查文件内容。"); return; }
+      const { skipped } = mergeExpenses(current.expenses || [], rows);
+      setPreview({ rows, fileName: file.name, context: snapshot, skipped });
+    } catch (cause) {
+      if (request !== selection.current || ledgerContextSnapshot() !== snapshot) return;
+      setError(cause instanceof Error ? cause.message : "无法读取报销表，请检查文件格式。");
     }
-    const { skipped } = mergeExpenses(store.expenses || [], rows);
-    setPreview({ rows, fileName: file.name, skipped });
   }
+  const staged = preview && preview.context === context ? preview : null;
   function apply() {
-    if (!preview) return;
+    if (!staged || blockedImport()) return;
+    if (ledgerContextSnapshot() !== staged.context) { setPreview(null); toast.error("台账已变更，请重新选择报销文件"); return; }
+    const existing = useApp.getState().expenses || [];
     if (mode === "replace") {
-      store.replaceExpenses(preview.rows);
-      toast.success(`已替换为 ${preview.rows.length} 条报销`);
+      if (!confirm(`用文件中的 ${staged.rows.length} 条覆盖本台账全部年份的 ${existing.length} 条报销？Excel 无法恢复原收款批次和影像关联。`)) return;
+      const rows = staged.rows.map((row) => row.id ? row : { ...row, id: uid() });
+      store.replaceExpenses(rows);
+      toast.success(`已替换为 ${rows.length} 条报销`);
     } else {
-      const { merged, added, skipped } = mergeExpenses(store.expenses || [], preview.rows);
-      store.replaceExpenses(merged);
+      const { merged, added, skipped } = mergeExpenses(existing, staged.rows);
+      if (added) store.replaceExpenses(merged);
       toast.success(`已追加 ${added} 条报销${skipped ? `，跳过 ${skipped} 条重复` : ""}`);
     }
     setPreview(null);
@@ -486,12 +508,13 @@ export function ExpenseImport() {
   return (
     <>
       <ExcelBtn label="导入报销" onFile={onFile} />
-      {preview ? (
+      {error ? <p role="alert" className="basis-full whitespace-pre-line rounded-md border border-warn p-3 text-sm text-warn">{error}</p> : null}
+      {staged ? (
         <section className="basis-full mt-3 rounded-xl border border-accent bg-surface p-4">
           <h2 className="font-semibold">报销导入确认</h2>
           <p className="mt-1 text-sm text-muted">
-            {preview.fileName} · {preview.rows.length} 条
-            {preview.skipped ? ` · 跳过 ${preview.skipped} 条重复` : ""}
+            {staged.fileName} · {staged.rows.length} 条
+            {mode === "add" && staged.skipped ? ` · 跳过 ${staged.skipped} 条已存在明细` : ""}
           </p>
           <div className="mt-3 flex flex-wrap gap-2">
             <label className="inline-flex items-center gap-1.5 text-sm">
@@ -502,7 +525,7 @@ export function ExpenseImport() {
             </label>
           </div>
           <p className="mt-2 text-xs text-muted">
-            {mode === "replace" ? "替换模式：会清空所有原有报销记录，只保留导入的。" : "增加模式：在现有报销记录后追加。"}
+            {mode === "replace" ? "替换覆盖本台账全部年份的报销。Excel 中只有凭证文件名，无法还原收款批次和影像关联。" : "增加模式优先按编号识别已存在明细，旧文件没有编号时按同年同内容笔数核对。"}
           </p>
           <div className="mt-4 flex gap-2">
             <Button onClick={apply}>确认导入</Button>
@@ -516,8 +539,9 @@ export function ExpenseImport() {
 
 /* ───────────── 整本导入（按内容键去重后合并写入） ───────────── */
 export function FullBookImport() {
-  const store = useApp();
-  return (
+  const [importError, setImportError] = React.useState("");
+  const selection = React.useRef(0);
+  const picker = (
     <FilePick
       accept=".xlsx,.xls"
       label="选择整本台账 / 备份文件"
@@ -529,12 +553,22 @@ export function FullBookImport() {
         if (blockedImport()) return;
         const context = ledgerContextSnapshot();
         if (context === null) { toast.error("台账正在切换或加载，请稍后重试"); return; }
-        const wbBuf = await file.arrayBuffer();
-        const parsed = parseFullAttendanceWorkbook(wbBuf, store.year);
-        // 合同 + 明细：备份工作簿把「合同管理表 / 月报量 / 开票 / 收款」拼在同一份文件里（1.8.14）。
-        // 恢复若只用整本导入、不解析这几张表，合同整块会丢（工作包 C 核查出的缺口）。
-        // 复用既有 parseContractWorkbook，不另写一套解析。
-        const cparsed = parseContractWorkbook(wbBuf);
+        const request = ++selection.current;
+        setImportError("");
+        let parsed: ReturnType<typeof parseFullAttendanceWorkbook>;
+        let cparsed: ReturnType<typeof parseContractWorkbook>;
+        try {
+          const wbBuf = await file.arrayBuffer();
+          if (request !== selection.current) return;
+          if (ledgerContextSnapshot() !== context) { toast.error("台账已变更，请重新选择文件"); return; }
+          parsed = parseFullAttendanceWorkbook(wbBuf, useApp.getState().year);
+          // 恢复同时解析合同及其明细，使用与分项导入相同的解析器。
+          cparsed = parseContractWorkbook(wbBuf);
+        } catch (cause) {
+          if (request !== selection.current || ledgerContextSnapshot() !== context) return;
+          setImportError(cause instanceof Error ? cause.message : "无法读取整本台账，请检查文件格式。");
+          return;
+        }
         if (
           !parsed.people.length &&
           !parsed.teams.length &&
@@ -548,7 +582,8 @@ export function FullBookImport() {
           toast.error("没有读到班组、人员、考勤、发放、报销、保险或合同");
           return;
         }
-        // 发放/报销/合同按内容键去重：同一份整本重复导入不再翻倍
+        // 报销优先按稳定记录编号匹配，旧无编号文件再按已有笔数判断。
+        const store = useApp.getState();
         const payMerge = mergePayments(store.payments, parsed.payments || []);
         const expMerge = mergeExpenses(store.expenses || [], parsed.expenses || []);
         const conMerge = mergeContracts(store.contracts, store.contractEntries, cparsed.contracts, cparsed.entries);
@@ -562,13 +597,15 @@ export function FullBookImport() {
               `人员 ${parsed.people.length} 人 · 考勤 ${parsed.attendance.length} 条 · 发放 ${parsed.payments.length} 条（跳过 ${payMerge.skipped} 条重复）· ` +
               `报销 ${(parsed.expenses || []).length} 条（跳过 ${expMerge.skipped} 条重复）· 保单 ${(parsed.policies || []).length} 份 · 保险人员 ${(parsed.members || []).length} 人 · ` +
               `合同 ${cparsed.contracts.length} 份（含 ${cparsed.entries.length} 条明细，跳过 ${conMerge.skipped} 份重复）。\n\n` +
-              "同名班组、同名人员、同保单号保单、重复发放/报销/合同（年份+项目号+项目名称）会被跳过；同一人同一月的考勤用文件里的行覆盖；其余数据追加保留。" +
+              "同名班组、同名人员、同保单号保单以及已存在的发放、报销和合同会被跳过。同一人同一月的考勤用文件里的行覆盖，其余数据追加保留。" +
+              (parsed.expenses.length ? "\n报销优先按编号匹配，旧无编号记录按同年同内容的已有笔数核对。Excel 不包含收款批次和影像关联。" : "") +
               (legacyDup ? `\n\n${legacyDup}` : ""),
           )
         )
           return;
         if (blockedImport()) return;
         if (ledgerContextSnapshot() !== context) { toast.error("台账已切换或重新加载，请重新选择文件"); return; }
+        if (useApp.getState() !== store) { toast.error("台账有新改动，请重新选择文件核对合并范围"); return; }
         const teamsAdded = store.importTeams(parsed.teams);
         const byName = Object.fromEntries(store.people.map((p) => [p.name, p]));
         const merged = store.people.slice();
@@ -580,7 +617,7 @@ export function FullBookImport() {
           }
         if (added) store.replacePeople(merged);
         if (parsed.payments.length) store.replacePayments(payMerge.merged);
-        if (parsed.expenses && parsed.expenses.length) store.replaceExpenses(expMerge.merged);
+        if (expMerge.added) store.replaceExpenses(expMerge.merged);
         // 合同：同键（年份+项目号+项目名称）跳过，新的连明细一起落（去重键的唯一实现在 excel/contracts.ts）
         if (cparsed.contracts.length || cparsed.entries.length)
           store.replaceContracts(conMerge.contracts, conMerge.entries);
@@ -628,6 +665,12 @@ export function FullBookImport() {
         );
       }}
     />
+  );
+  return (
+    <>
+      {picker}
+      {importError ? <p role="alert" className="mt-2 whitespace-pre-line rounded-md border border-warn p-3 text-sm text-warn">{importError}</p> : null}
+    </>
   );
 }
 

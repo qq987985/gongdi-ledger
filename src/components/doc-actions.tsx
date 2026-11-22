@@ -6,6 +6,7 @@ import { logOp } from "~/lib/audit";
 import { PreviewModal, previewKindOf, type PreviewTarget } from "~/components/preview";
 import { copyText } from "~/lib/utils";
 import { round2 } from "~/lib/wage";
+import { BOOK_CHANGED_MSG, bookFetch, captureBookRequest } from "~/lib/book-request";
 
 const DB_NAME = "gongdi-docs";
 const STORE = "docs";
@@ -75,7 +76,7 @@ export async function setDoc(
   id: string,
   kind: string,
   file: File,
-  opts?: { replace?: boolean },
+  opts?: { replace?: boolean; request?: typeof bookFetch },
 ): Promise<string> {
   if (file.size === 0) throw new Error("文件为空，请选择有内容的文件");
   if (!nasEnabled()) {
@@ -87,7 +88,9 @@ export async function setDoc(
   body.set("kind", kind);
   body.set("file", file, file.name);
   if (opts && opts.replace) body.set("replace", "1");
-  const res = await fetch("/api/doc", { method: "PUT", credentials: "include", body });
+  const request = opts?.request ?? bookFetch;
+  const res = await request("/api/doc", { method: "PUT", credentials: "include", body });
+  if (res.status === 412) throw new Error(BOOK_CHANGED_MSG);
   if (!res.ok) throw new Error(`文件上传失败（${res.status}）`);
   let name = file.name;
   try {
@@ -105,10 +108,11 @@ export async function removeDoc(id: string, kind: string): Promise<void> {
     await idbDel(id, kind);
     return;
   }
-  const res = await fetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
+  const res = await bookFetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
     method: "DELETE",
     credentials: "include",
   });
+  if (res.status === 412) throw new Error(BOOK_CHANGED_MSG);
   if (!res.ok) throw new Error(`文件删除失败（${res.status}）`);
   void logOp("删除影像", `${DOC_KIND_LABEL[kind] || kind} ${id}`, "影像资料");
 }
@@ -116,7 +120,7 @@ export async function removeDoc(id: string, kind: string): Promise<void> {
 export async function getDocBlob(id: string, kind: string, fileName?: string): Promise<DocBlob | null> {
   if (nasEnabled()) {
     try {
-      const r = await fetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
+      const r = await bookFetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
         credentials: "include",
       });
       if (r.ok)
@@ -289,6 +293,7 @@ export function DocActions({
   onDeleted,
   onReplaced,
   readOnly = false,
+  allowCopy = true,
 }: {
   id: string;
   kind: string;
@@ -299,6 +304,7 @@ export function DocActions({
   onReplaced?: (saved: string) => void;
   /** true = 只读账号：只留查看/下载/复制，隐藏「替换 / 上传 / 删除」（1.8.7） */
   readOnly?: boolean;
+  allowCopy?: boolean;
 }) {
   const ref = React.useRef<HTMLInputElement>(null);
   const [preview, setPreview] = React.useState<PreviewTarget | null>(null);
@@ -349,7 +355,7 @@ export function DocActions({
             <Download className="mr-1 inline size-3" />
             下载
           </button>
-          <button
+          {allowCopy ? <button
             type="button"
             className="rounded-sm border border-line px-1.5 py-0.5 text-[11px] hover:border-accent"
             onClick={async () => {
@@ -361,7 +367,7 @@ export function DocActions({
           >
             <Copy className="mr-1 inline size-3" />
             复制
-          </button>
+          </button> : null}
         </>
       ) : (
         <span className="self-center text-[11px] text-subtle">未上传</span>
@@ -374,6 +380,8 @@ export function DocActions({
             accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.webp,.xlsx,.xls"
             className="sr-only"
             onChange={async (e) => {
+              // 同名确认可能等待用户，上传继续使用打开选择时的台账归属。
+              const request = captureBookRequest();
               const f = e.target.files?.[0];
               e.target.value = "";
               if (!f) return;
@@ -393,7 +401,7 @@ export function DocActions({
               // 413「文件太大，最大 50MB」）时界面一声不响。把服务端原文交给用户。
               let saved = "";
               try {
-                saved = (await setDoc(id, kind, named, { replace })) || named.name;
+                saved = (await setDoc(id, kind, named, { replace, request })) || named.name;
               } catch (err) {
                 toast.error(err instanceof Error ? err.message : "上传失败，请检查网络后重试");
                 return;

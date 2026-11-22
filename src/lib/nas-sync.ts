@@ -1,7 +1,8 @@
 import { canManageLedger, livePerms, setLivePerms } from "./perms";
 import { authOp, authStatus } from "./auth";
 import { emptyState, useApp } from "./store";
-import { backupCounts, backupSummaryText, buildBackupWorkbook, type BackupBookInput, type BackupCounts } from "./backup-book";
+import type { BackupBookInput, BackupCounts } from "./backup-book";
+import { bindBookRequest, BOOK_CHANGED_MSG, bookFetch, cachedBookOwner, captureBookRequest, rememberCachedBookOwner, setBookChanging } from "./book-request";
 import { toast } from "sonner";
 import { nasEnabled, setNasEnabled } from "./nas-flag";
 import { ledgerGzipOn, setLedgerGzip } from "./ledger-gzip-flag";
@@ -20,6 +21,9 @@ let ledgerRevision = "";
 let pullDepth = 0;
 /** 本机有改动还没成功推到服务器（用来在「重新加载」覆盖本机之前先问一声） */
 let dirty = false;
+// 旧请求只确认它发出时包含的改动。防抖期间产生的新改动仍须保存。
+let localEdit = 0;
+let savedEdit = 0;
 /** 模式可用不代表身份已确认；身份与缓存归属校验完成前，不允许任何自动/显式推送。 */
 let syncReady = false;
 let syncEpoch = 0;
@@ -44,10 +48,11 @@ export function ledgerIdentitySnapshot(): string | null {
 }
 async function duringBookTransition<T>(action: () => Promise<T>): Promise<T> {
   transitionDepth++;
+  setBookChanging(true);
   transitionGeneration++;
   contextChanged();
   try { return await action(); }
-  finally { transitionDepth--; contextChanged(); }
+  finally { transitionDepth--; setBookChanging(transitionDepth > 0); contextChanged(); }
 }
 
 /** 开机、重新鉴权、退出登录先暂停；旧队列和迟到的拉取不能带入下一次身份。 */
@@ -71,6 +76,7 @@ export function resumeNasSync(): void {
  * 只有重新拉成功（真的拿到某本台账的数据）才解除。
  */
 let bookBlocked = false;
+let bookChangedElsewhere = false;
 /**
  * 拉取代际号（G1 / 专家评审 A15）。**每一次拉取、每一次「切册/新建/删除/换账号」都会 +1**，
  * 响应回来时代际对不上就**整包丢弃**（不写 store、不写本机缓存）。
@@ -81,6 +87,7 @@ let bookBlocked = false;
  * 让内存回到 A 的 3 人，随后 PUT 带的就是 A 的人员 + 新录入）。
  */
 let pullGen = 0;
+let appliedPullGen = -1;
 /** 拉取串行队列（与 pushQueue 对称）：同一时刻只有一个拉取在飞，避免同册两次拉取乱序落地 */
 let pullQueue: Promise<void> = Promise.resolve();
 /** 在途拉取的中断句柄：作废代际时顺手中断它，省掉切册后白等一个慢响应（拿不到也不影响正确性） */
@@ -131,7 +138,8 @@ function timeoutFetch(url: string, ms: number, init?: RequestInit, signal?: Abor
     else signal.addEventListener("abort", onAbort);
   }
   const t = window.setTimeout(() => c.abort(), ms);
-  return fetch(url, { ...init, credentials: "include", signal: c.signal }).finally(() => {
+  const request = url === "/api/ledger" ? bookFetch : fetch;
+  return request(url, { ...init, credentials: "include", signal: c.signal }).finally(() => {
     window.clearTimeout(t);
     if (signal) signal.removeEventListener("abort", onAbort);
   });
@@ -208,7 +216,10 @@ async function reportPullFailure(r: Response): Promise<void> {
  */
 export function dropLocalLedger(reason: string): void {
   // G1：本机都清了，在途拉取（说的是上一本/上一个账号的事）绝不许再落地
+  syncEpoch += 1;
   invalidateInFlightPulls(reason);
+  window.clearTimeout(saveTimer);
+  saveTimer = undefined;
   const uiStyle = useApp.getState().uiStyle;
   const accessHash = useApp.getState().accessHash;
   applyRemote(() => useApp.getState().setAll({ ...emptyState(), accessHash, uiStyle }));
@@ -221,8 +232,6 @@ export function dropLocalLedger(reason: string): void {
 }
 
 /** 本机缓存归属哪个「账号::台账」。只记一个字符串，用来判断缓存是不是当前会话的。 */
-const CACHE_OWNER_KEY = "gongdi-ledger-v5-owner";
-
 export type CacheOwnerState = "same" | "absent" | "changed";
 
 /**
@@ -235,15 +244,16 @@ export function checkCacheOwner(userId: string, bookId: string): CacheOwnerState
   const next = `${userId}::${bookId}`;
   let prev = "";
   try {
-    prev = localStorage.getItem(CACHE_OWNER_KEY) || "";
+    prev = cachedBookOwner();
   } catch {}
   if (!prev) return "absent";
   return prev === next ? "same" : "changed";
 }
 
 export function setCacheOwner(userId: string, bookId: string): void {
+  bindBookRequest(userId, bookId);
   try {
-    localStorage.setItem(CACHE_OWNER_KEY, `${userId}::${bookId}`);
+    rememberCachedBookOwner(`${userId}::${bookId}`);
   } catch {}
 }
 
@@ -274,6 +284,7 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
   if (gen !== pullGen) return;
   /** 这次拉取是否已经被作废（切册/新建/删除/换账号/又来了一次拉取） */
   const stale = () => gen !== pullGen;
+  const editAtStart = localEdit;
   const ac = new AbortController();
   inflightPull = ac;
   pullDepth += 1;
@@ -283,6 +294,10 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
     // 迟到的响应：整包丢弃（不写 store、不写本机缓存、不弹提示）—— 这就是 G1 的核心
     if (stale()) return;
     if (!r.ok) {
+      if (r.status === 412) {
+        reportBookChange();
+        return;
+      }
       await reportPullFailure(r);
       if (stale()) return;
       // 401/403/404 = 这个账号本来就不该看到这本台账的数据。这时候留着上一份，
@@ -295,15 +310,21 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
       return;
     }
     bookBlocked = false;
-    ledgerRevision = r.headers.get("x-ledger-revision") || "";
+    bookChangedElsewhere = false;
+    const revision = r.headers.get("x-ledger-revision") || "";
     const j = await r.json();
     if (stale()) return;
+    if (opts.discardLocal && localEdit !== editAtStart) {
+      syncFailed("读取期间又有新的本机改动，请核对后重试同步。");
+      return;
+    }
     if (j.empty) {
       // 服务器上这本台账还没有数据
       if (opts.seed) {
         // 只在一开始的「把本机旧数据升级进当前台账」这条路允许写入；这里是有意为之，放行
         // （但要再确认这次 seed 没被切册作废，否则就是把上一本的数据写进新册）
         if (stale()) return;
+        ledgerRevision = revision;
         // 这次 seed 推送期间若从中再发起拉取（409 → 用户选「放弃本机」→ 再拉一次），
         // 那次拉取必须**绕过串行队列**：它排队的对象正是「正在等这次推送的这次拉取」（自锁）。
         // 只在这一个窗口里放行，别的时候拉取仍然严格串行。
@@ -317,14 +338,17 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
       }
       if (!opts.discardLocal && !confirmDiscardLocal("加载这本空台账")) return;
       if (stale()) return;
+      ledgerRevision = revision;
       // 新建 / 切换过来的空台账：清掉上一本台账的残留数据，等用户真正改动时再落盘
       applyRemote(() => useApp.getState().setAll({ ...emptyState(), uiStyle: useApp.getState().uiStyle }));
-      dirty = false;
+      appliedPullGen = gen;
+      syncOk();
       return;
     }
     if (!j.people || !Array.isArray(j.people)) return;
     if (!opts.discardLocal && !confirmDiscardLocal("重新加载服务器上的台账")) return;
     if (stale()) return;
+    ledgerRevision = revision;
     applyRemote(() =>
       useApp.getState().setAll({
         schemaVersion: j.schemaVersion || LEDGER_SCHEMA_VERSION,
@@ -347,7 +371,8 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
         uiStyle: useApp.getState().uiStyle,
       }),
     );
-    dirty = false;
+    appliedPullGen = gen;
+    syncOk();
   } catch (err) {
     // 被作废而中断的请求不是故障：不要弹「读取失败」（用户正在切册，弹了只会更迷惑）
     if (stale() || ac.signal.aborted) return;
@@ -379,8 +404,17 @@ function syncFailed(msg: string): void {
   }
 }
 
+function reportBookChange(): void {
+  bookBlocked = true;
+  bookChangedElsewhere = true;
+  syncFailed(BOOK_CHANGED_MSG);
+  contextChanged();
+}
+
 /** 保存成功（或本机内容已被服务器版本取代）：清掉「未同步」状态 */
-function syncOk(): void {
+function syncOk(edit = localEdit): void {
+  savedEdit = edit;
+  if (edit !== localEdit) return;
   failedNotified = false;
   dirty = false;
   setSyncIdle();
@@ -407,7 +441,9 @@ async function gzipJson(text: string): Promise<ArrayBuffer | null> {
   }
 }
 
-async function putLedger(revision: string, epoch: number): Promise<Response> {
+async function putLedger(revision: string, epoch: number): Promise<{ response: Response; edit: number }> {
+  const request = captureBookRequest();
+  const edit = localEdit;
   const body = sliceState(useApp.getState());
   const json = JSON.stringify(body);
   // LEDGER_GZIP=off：上行不压缩（服务端照旧接受 gzip，老客户端不受影响）
@@ -416,18 +452,23 @@ async function putLedger(revision: string, epoch: number): Promise<Response> {
   // gz 为 null = 未压缩：不带 content-encoding，服务端按原样解析（向后兼容老客户端/老浏览器）
   const headers: Record<string, string> = { ...PUT_HEADERS(revision) };
   if (gz) headers["content-encoding"] = "gzip";
-  return fetch("/api/ledger", {
+  const response = await request("/api/ledger", {
     method: "PUT",
     credentials: "include",
     headers,
     body: gz ?? json,
   });
+  return { response, edit };
 }
 
 /** 重新读一次服务器版本号（409 之后要用它做「以本机覆盖」） */
 async function refreshRevision(): Promise<string | null> {
   try {
     const r = await timeoutFetch("/api/ledger", 4e3);
+    if (r.status === 412) {
+      reportBookChange();
+      return null;
+    }
     if (!r.ok) return null;
     const rev = r.headers.get("x-ledger-revision") || "";
     return rev;
@@ -451,47 +492,51 @@ async function pushNasLedgerNow(force = false, epoch = syncEpoch): Promise<void>
     // A1：服务器刚说过「这本台账你读不了」。这时把本机（上一本册子的）数据推上去，
     // 就是往别的/不可用的册子里写整本快照 —— 宁可只留在本机，并让用户重新选台账。
     if (dirty)
-      syncFailed("这本台账对你已不可用（可能已被移除或删除），改动只保留在本机；请重新登录或在左上角选择台账");
+      syncFailed(bookChangedElsewhere ? BOOK_CHANGED_MSG : "这本台账对你已不可用（可能已被移除或删除），改动只保留在本机；请重新登录或在左上角选择台账");
     return;
   }
   try {
-    let r = await putLedger(ledgerRevision, epoch);
+    let { response: r, edit } = await putLedger(ledgerRevision, epoch);
     if (!syncReady || epoch !== syncEpoch) return;
     if (!r.ok && r.status === 409) {
       // 冲突不再是死路：拉最新版本号，然后让用户选「以本机覆盖」还是「放弃本机」
       const fresh = await refreshRevision();
       if (!syncReady || epoch !== syncEpoch) return;
       if (fresh === null) {
-        syncFailed("同步冲突，且无法读取服务器版本，请检查网络后重试");
+        if (!bookBlocked) syncFailed("同步冲突，且无法读取服务器版本，请检查网络后重试");
         return;
       }
-      ledgerRevision = fresh;
       // 409 的「取消 / Esc」= 放弃本机改动（C3）：文案把后果写明白，别让用户以为只是「稍后再说」
       const overwrite = window.confirm(
         "服务器上的台账已被其他设备修改。\n\n【确定】用本机数据覆盖服务器（服务器上别处改的那份会被丢掉）\n【取消 / Esc】放弃本机这批改动（改不回本机了），改用服务器上的版本",
       );
       if (!overwrite) {
-        syncOk();
+        const previous = appliedPullGen;
+        const discardEdit = localEdit;
         await pullNasLedger({ discardLocal: true });
-        toast.success("已加载服务器上的版本");
+        if (epoch !== syncEpoch) return;
+        if (appliedPullGen !== previous && appliedPullGen === pullGen) toast.success("已加载服务器上的版本");
+        else if (!bookBlocked && localEdit === discardEdit) syncFailed("尚未加载服务器版本，本机改动还在，请检查网络后重试");
         return;
       }
-      r = await putLedger(ledgerRevision, epoch);
+      ({ response: r, edit } = await putLedger(fresh, epoch));
       if (!syncReady || epoch !== syncEpoch) return;
       if (r.ok) {
         ledgerRevision = r.headers.get("x-ledger-revision") || ledgerRevision;
-        syncOk();
-        toast.success("已用本机数据覆盖服务器");
+        syncOk(edit);
+        if (!dirty) toast.success("已用本机数据覆盖服务器");
         return;
       }
+      if (r.status === 412) { reportBookChange(); return; }
       syncFailed(r.status === 409 ? "覆盖失败：服务器又被改动了，请再试一次" : `覆盖失败（${r.status}）`);
       return;
     }
     if (r.ok) {
       ledgerRevision = r.headers.get("x-ledger-revision") || ledgerRevision;
-      syncOk();
+      syncOk(edit);
       return;
     }
+    if (r.status === 412) { reportBookChange(); return; }
     if (r.status === 503) {
       syncFailed("服务器上的台账文件读取失败，保存已拒绝，请联系管理员（不要清空 data）");
       return;
@@ -555,8 +600,13 @@ export type FlushOutcome = { status: "ok" } | { status: "skipped"; reason: strin
  */
 export async function flushPendingLedger(): Promise<FlushOutcome> {
   if (!nasEnabled()) return { status: "skipped", reason: "本机没连服务器：台账只在浏览器里" };
-  if (!dirty) return { status: "ok" }; // 没有本机改动可丢
-  await pushNasLedger();
+  const epoch = syncEpoch;
+  while (dirty && epoch === syncEpoch) {
+    const confirmed = savedEdit;
+    await pushNasLedger();
+    if (savedEdit === confirmed) break; // 请求失败或被门禁阻止，交给调用方处理。
+  }
+  if (epoch !== syncEpoch) return { status: "failed", reason: "台账身份已切换，请重新确认保存范围" };
   if (dirty)
     return {
       status: "failed",
@@ -600,11 +650,14 @@ async function enterBookAfterTransition(what: string): Promise<string> {
   invalidateInFlightPulls(what);
   const s = await authStatus().catch(() => null);
   const bookId = String(s?.bookId || "");
-  if (s) {
+  if (s?.user && bookId) {
     setLivePerms(s.persist ? s.perms || ["*"] : ["*"]);
     setCacheOwner(String(s.user?.id || ""), bookId);
   }
   dropLocalLedger(what);
+  if (!s?.user || !bookId) { bookBlocked = true; return ""; }
+  bookBlocked = true;
+  bookChangedElsewhere = false;
   await pullNasLedger();
   return bookId;
 }
@@ -687,7 +740,8 @@ async function deleteBookOnce(id: string, opts: { action?: string; ask?: AskFn }
  * **全实体**都在里面（人员 / 各年各月考勤 / 发放 / 报销 / 合同+明细 / 保险+参保人），
  * 这里只负责写盘，并把「这份备份里装了什么」的条数带回界面（肉眼校对用）。
  */
-export async function pushNasBackup(): Promise<{ filename: string; counts: BackupCounts; summary: string }> {
+export async function pushNasBackup(): Promise<{ filename: string; path: string; counts: BackupCounts; summary: string }> {
+  const request = captureBookRequest();
   const s = useApp.getState();
   const input: BackupBookInput = {
     year: s.year,
@@ -702,15 +756,19 @@ export async function pushNasBackup(): Promise<{ filename: string; counts: Backu
     insurancePolicies: s.insurancePolicies || [],
     insuranceMembers: s.insuranceMembers || [],
   };
+  const { backupCounts, backupSummaryText, buildBackupWorkbook } = await import("./backup-book");
   const counts = backupCounts(input);
-  if (!nasEnabled()) return { filename: "", counts, summary: "" };
+  if (!nasEnabled()) return { filename: "", path: "", counts, summary: "" };
   const wb = buildBackupWorkbook(input);
   const { writeCenteredXlsx } = await import("./xlsx-center");
   const data = await writeCenteredXlsx(wb);
-  const r = await fetch("/api/backup", { method: "POST", credentials: "include", body: data });
+  const r = await request("/api/backup", { method: "POST", credentials: "include", body: data });
+  if (r.status === 412) throw new Error(BOOK_CHANGED_MSG);
   if (!r.ok) throw new Error("backup failed");
+  const receipt = (await r.json()) as { filename?: string; path?: string };
   return {
-    filename: ((await r.json()) as { filename?: string }).filename || "",
+    filename: receipt.filename || "",
+    path: receipt.path || "",
     counts,
     summary: backupSummaryText(counts),
   };
@@ -734,6 +792,7 @@ export async function startNasSync(): Promise<boolean> {
     // 前者不能回推，后者根本不该落盘（B3：只读账号切年份原来会被判成「有改动」）
     if (syncMuted()) return;
     if (!syncReady || !nasEnabled()) return;
+    localEdit += 1;
     dirty = true;
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(tick, 500);

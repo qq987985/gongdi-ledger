@@ -302,6 +302,30 @@ try {
   assert.equal(originalUpload.status(), 200);
   const oldFile = await ctx.request.get("/api/doc?id=old-a&kind=payout"); assert.equal(oldFile.status(), 200);
   const oldBytes = await oldFile.body();
+  await page.goto("/files", { waitUntil: "networkidle" });
+  const fileRow = page.getByRole("row").filter({ hasText: oldA.payoutFileName });
+  await fileRow.getByRole("button", { name: "查看", exact: true }).waitFor();
+  assert.equal(await fileRow.getByRole("button", { name: "下载", exact: true }).count(), 1);
+  for (const label of ["复制", "替换", "删除"]) {
+    assert.equal(await fileRow.getByRole("button", { name: label, exact: true }).count(), 0, `报销打款凭证不能在影像页${label}`);
+  }
+  await fileRow.getByRole("button", { name: "查看", exact: true }).click();
+  const receiptPreview = page.getByRole("dialog", { name: `预览：${oldA.payoutFileName}`, exact: true });
+  await receiptPreview.waitFor();
+  await page.keyboard.press("Escape"); await receiptPreview.waitFor({ state: "hidden" });
+  await fileRow.getByRole("link", { name: "打开收款批次", exact: true }).click();
+  await modal().waitFor();
+  assert.equal(await modal().getByTestId("expense-payout-members").locator("[data-expense-id]").count(), 2, "从影像页进入时必须打开完整批次");
+  assert.ok(await modal().getByText(oldA.payoutFileName, { exact: true }).isVisible());
+  const modalReceipt = modal().getByRole("button", { name: "查看", exact: true });
+  await modalReceipt.click(); await receiptPreview.waitFor();
+  await page.keyboard.press("Escape"); await receiptPreview.waitFor({ state: "hidden" });
+  assert.ok(await modal().isVisible(), "Esc 只应关闭内层凭证预览");
+  assert.ok(await modalReceipt.evaluate((button) => button === document.activeElement), "关掉凭证预览后应返回回单按钮");
+  await closeModal();
+  assert.deepEqual((await ledger()).expenses, before.expenses, "查阅回单不能修改收款批次");
+  assert.deepEqual(await (await ctx.request.get("/api/doc?id=old-a&kind=payout")).body(), oldBytes);
+  report.push({ scenario: "files-receipt-is-readonly-and-opens-complete-batch", passed: true });
   await openBatch("old-a");
   await modal().getByLabel("选择收款凭证", { exact: true }).setInputFiles({ name: "合成替换回单.png", mimeType: "image/png", buffer: receipt });
   await save(true);
@@ -314,6 +338,27 @@ try {
   assert.deepEqual(current.expenses, before.expenses);
   assert.deepEqual(await (await ctx.request.get("/api/doc?id=old-a&kind=payout")).body(), oldBytes);
   report.push({ scenario: "replace-receipt-moves-whole-batch-and-undo-keeps-old-file", passed: true });
+
+  const legacyDates = { ...fixture, expenses: rows.map((row) => row.payoutId === "old-a" ? { ...row, payoutDate: "" } : row) };
+  before = await load(legacyDates);
+  await openBatch("old-a");
+  const receiveDate = modal().getByLabel("收款日期", { exact: true });
+  assert.equal(await receiveDate.inputValue(), oldA.reimbursedAt, "已收款旧批应沿用真实日期");
+  await receiveDate.fill("2026-11-20");
+  dismissNextDialog = true; await save(true);
+  assert.match(dialogs.at(-1).message, /2026-11-01.*2026-11-20/, "改写历史收款日期须展示原日期和新日期");
+  assert.deepEqual((await ledger()).expenses, before.expenses, "取消日期变更须保留历史记录");
+  await receiveDate.fill(oldA.reimbursedAt); await save(true);
+  current = await persisted((data) => byIds(data, ["a1", "a2"]).every((row) => row.payoutDate === oldA.reimbursedAt));
+  assert.ok(byIds(current, ["a1", "a2"]).every((row) => row.reimbursedAt === oldA.reimbursedAt));
+  const missingDates = { ...fixture, expenses: rows.map((row) => row.payoutId === "old-a" ? { ...row, payoutDate: "", reimbursedAt: "" } : row) };
+  before = await load(missingDates); await openBatch("old-a");
+  assert.equal(await receiveDate.inputValue(), "", "历史日期缺失不可填成今天");
+  await save(true);
+  await modal().getByRole("alert").filter({ hasText: "请填写有效的收款日期" }).waitFor();
+  assert.deepEqual((await ledger()).expenses, before.expenses);
+  await closeModal();
+  report.push({ scenario: "historical-receipt-dates-keep-old-value-and-require-explicit-change", passed: true });
 
   const mixed = { ...fixture, expenses: rows.map((row) => row.id === "a2" ? { ...row, status: "未报销", payoutDate: "", reimbursedAt: "" } : row) };
   before = await load(mixed); await openBatch("old-a");
@@ -399,6 +444,67 @@ try {
   assert.deepEqual((await ledger()).expenses, fixture.expenses, "旧册未完成的批次不得提前保存");
   report.push({ scenario: "late-upload-after-book-switch-does-not-cross-ledgers", passed: true });
 
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  before = await load();
+  const opener = page.getByRole("button", { name: "登记收款", exact: true });
+  await opener.focus(); await page.keyboard.press("Enter"); await modal().waitFor();
+  const close = modal().getByRole("button", { name: "关闭", exact: true });
+  assert.ok(await close.evaluate((button) => button === document.activeElement), "键盘打开后焦点应移入弹窗");
+  await page.keyboard.press("Shift+Tab");
+  assert.ok(await modal().getByLabel("选择收款凭证").evaluate((input) => input === document.activeElement), "向后 Tab 应绕到窗口最后一个可用操作");
+  await page.keyboard.press("Tab");
+  assert.ok(await close.evaluate((button) => button === document.activeElement), "向前 Tab 应绕回窗口开头");
+  await page.keyboard.press("Escape"); await modal().waitFor({ state: "hidden" });
+  assert.ok(await opener.evaluate((button) => button === document.activeElement), "关闭弹窗后应还原到发起按钮");
+  await page.getByRole("checkbox", { name: "选择 旧批甲材料", exact: true }).check();
+  await page.getByRole("checkbox", { name: "选择 新材料甲", exact: true }).check();
+  await page.getByRole("textbox", { name: "搜索报销", exact: true }).fill("新");
+  assert.match(await page.getByLabel("当前筛选报销明细汇总").innerText(), /筛选结果 2 笔 · 合计 ¥30\.30/);
+  const selection = await page.getByLabel("报销选择操作").innerText();
+  assert.match(selection, /已选 2 笔 · ¥110\.10/); assert.match(selection, /其中 1 笔在当前筛选范围外/);
+  dismissNextDialog = true;
+  await page.getByRole("button", { name: "删除所选（2）", exact: true }).click();
+  assert.match(dialogs.at(-1).message, /1 笔在当前筛选范围外.*会删除/);
+  assert.match(dialogs.at(-1).message, /¥110\.10/);
+  assert.deepEqual((await ledger()).expenses, before.expenses);
+  await page.getByRole("button", { name: "删除所选（2）", exact: true }).click();
+  const deleted = await persisted((data) => !byIds(data, ["a1", "n1"]).length);
+  assert.deepEqual(deleted.expenses, before.expenses.filter((row) => row.id !== "a1" && row.id !== "n1"), "只删除确认范围内的两笔");
+  await page.getByRole("button", { name: "撤销删除报销", exact: true }).click();
+  const restored = await persisted((data) => byIds(data, ["a1", "n1"]).length === 2);
+  assert.deepEqual(restored.expenses, before.expenses, "撤销后服务器应完整恢复报销明细和所属批次");
+  report.push({ scenario: "keyboard-focus-filtered-delete-scope-and-persisted-undo", passed: true });
+
+  await page.setViewportSize({ width: 375, height: 667 }); await load();
+  await page.evaluate(() => localStorage.setItem("ledger-colw:expenses", JSON.stringify([48, 60, 52, 510, 120, 90, 90, 140, 80, 100, 100])));
+  await page.reload({ waitUntil: "networkidle" });
+  const itemHeader = page.getByRole("columnheader", { name: "项目", exact: true });
+  const itemWidth = await itemHeader.evaluate((node) => node.getBoundingClientRect().width);
+  assert.ok(itemWidth <= 220, `旧项目列宽不能撑开表格：${itemWidth}`);
+  const dateHeader = page.getByRole("columnheader", { name: "购买时间", exact: true });
+  assert.equal(await dateHeader.evaluate((node) => node.style.width), "120px", "其他列保留已保存的偏好");
+  const expenseName = page.getByRole("row").filter({ has: page.getByRole("checkbox", { name: "选择 新材料甲", exact: true }) });
+  assert.equal(await expenseName.getByText("新材料甲", { exact: true }).getAttribute("title"), "新材料甲", "精简列宽仍保留悬停全文");
+  await page.evaluate(() => localStorage.removeItem("ledger-colw:expenses"));
+  await load();
+  await selectNames(["新材料甲"]);
+  await modal().getByRole("button", { name: "已收到报销款", exact: true }).click();
+  await modal().getByLabel("收款人", { exact: true }).fill(""); await save(true);
+  const error = modal().getByRole("alert").filter({ hasText: "请填写收款人" }); await error.waitFor();
+  assert.ok(await error.evaluate((node) => {
+    const rect = node.getBoundingClientRect();
+    return rect.top >= 0 && rect.bottom <= innerHeight && node.contains(document.elementFromPoint(rect.left + 10, rect.top + 10));
+  }), "手机点击保存后应直接看到校验错误");
+  const receiptInput = modal().getByLabel("选择收款凭证", { exact: true });
+  const sameFile = { name: "同一张待选回单.png", mimeType: "image/png", buffer: receipt };
+  await receiptInput.setInputFiles(sameFile);
+  await modal().getByRole("button", { name: "移除待上传凭证", exact: true }).click();
+  assert.equal(await receiptInput.inputValue(), "", "移除文件应重置原生选择器");
+  await receiptInput.setInputFiles(sameFile);
+  assert.ok(await modal().getByText(/待保存：同一张待选回单/).isVisible(), "同一文件可再次加入");
+  await closeModal();
+  report.push({ scenario: "mobile-validation-file-reset-and-legacy-item-width", passed: true });
+
   for (const width of [1440, 375, 390]) {
     await page.setViewportSize({ width, height: 900 }); await load();
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, `${width}px 页面横向溢出`);
@@ -427,6 +533,8 @@ try {
   await readPage.goto("/expenses", { waitUntil: "networkidle" });
   const register = readPage.getByRole("button", { name: "登记收款", exact: true });
   assert.ok(await register.count() === 0 || await register.isDisabled(), "只读不能登记收款");
+  await readPage.getByRole("checkbox", { name: "选择 新材料甲", exact: true }).check();
+  assert.equal(await readPage.getByRole("button", { name: /删除所选/ }).count(), 0, "只读勾选可打单但不能看到删除操作");
   await readPage.getByRole("button", { name: "收款批次", exact: true }).click();
   await readPage.locator('[data-payout-id="old-a"]').getByRole("button", { name: "查看批次", exact: true }).click();
   const readModal = readPage.getByRole("dialog", { name: "登记报销收款", exact: true });

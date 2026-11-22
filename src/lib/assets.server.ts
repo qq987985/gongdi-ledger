@@ -576,6 +576,20 @@ async function sweepDocFiles(
   }
 }
 
+const documentQueues = new Map<string, Promise<unknown>>();
+
+/** 同册同类的文件名分配、指针更新、清理和归入在同一队列。影像读取不等待队列。 */
+async function withDocumentMutation<T>(dir: string, run: () => Promise<T>): Promise<T> {
+  const previous = documentQueues.get(dir) || Promise.resolve();
+  const next = previous.then(run, run);
+  documentQueues.set(dir, next);
+  try {
+    return await next;
+  } finally {
+    if (documentQueues.get(dir) === next) documentQueues.delete(dir);
+  }
+}
+
 export async function saveDoc(
   id: string,
   kind: string,
@@ -587,9 +601,20 @@ export async function saveDoc(
   await ensureDirs();
   const dir = docsDir(kind);
   if (!dir) return fileName || "";
-  await mkdir(dir, { recursive: true });
   const sid = safeId(id);
   if (!sid) return fileName || "";
+  return withDocumentMutation(dir, () => writeDocInDirectory(dir, sid, kind, buf, fileName, opts));
+}
+
+async function writeDocInDirectory(
+  dir: string,
+  sid: string,
+  kind: string,
+  buf: Buffer,
+  fileName: string,
+  opts: { replace?: boolean },
+): Promise<string> {
+  await mkdir(dir, { recursive: true });
   const ext = extname(fileName || "").slice(0, 8) || ".bin";
   let orig = (fileName || `file${ext}`).replace(/[\\/]/g, "");
   // 改指针之前先读出旧指针与共享情况（sweep 要用；扫的时候指针已换新名就算不出旧名了）
@@ -623,6 +648,10 @@ export async function removeDocFile(id: string, kind: string): Promise<void> {
   if (!persistOn()) return;
   const sid = safeId(id);
   if (!sid) return;
+  return withDocumentMutation(docsDir(kind), () => removeDocInDirectory(sid, kind));
+}
+
+async function removeDocInDirectory(sid: string, kind: string): Promise<void> {
   // 逐目录先读旧指针再清（与 saveDoc 同一口径：删也要删指针指向的那个文件，共享的除外）
   for (const d of bookDocDirs(kind)) {
     const prev = await readPointerName(d, sid);
@@ -747,22 +776,25 @@ export async function adoptLegacyAssets(led: LedgerRead): Promise<AdoptResult> {
 
   for (const kind of Object.keys(DOC_CN)) {
     const destDir = join(bookDir, DOC_CN[kind]);
-    for (const sid of idsFor(kind)) {
-      const loc = await findDocLocation(sid, kind);
-      if (!loc || isInsideBookAssets(loc.dir)) continue;
-      const dest = join(destDir, loc.file);
-      if (existsSync(dest)) {
-        out.skipped += 1;
-        continue;
+    await withDocumentMutation(destDir, async () => {
+      for (const sid of idsFor(kind)) {
+        const loc = await findDocLocation(sid, kind);
+        if (!loc || isInsideBookAssets(loc.dir)) continue;
+        const dest = join(destDir, loc.file);
+        if (existsSync(dest)) {
+          out.skipped += 1;
+          continue;
+        }
+        try {
+          await mkdir(destDir, { recursive: true });
+          await copyFile(join(loc.dir, loc.file), dest);
+          invalidateDirCache(destDir);
+          out.docs += 1;
+        } catch (err) {
+          await logServer("warn", "文档归入失败", { from: join(loc.dir, loc.file), error: String(err) });
+        }
       }
-      try {
-        await mkdir(destDir, { recursive: true });
-        await copyFile(join(loc.dir, loc.file), dest);
-        out.docs += 1;
-      } catch (err) {
-        await logServer("warn", "文档归入失败", { from: join(loc.dir, loc.file), error: String(err) });
-      }
-    }
+    });
   }
   await logServer("info", "历史影像归入本台账完成", { ...out });
   return out;

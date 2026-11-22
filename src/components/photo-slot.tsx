@@ -7,6 +7,7 @@ import { DropSurface } from "~/components/file-pick";
 import { copyPhoto, deletePhoto, downloadPhoto, fileToDataUrl, getPhoto, listPhotoFlags, scanPhotoFolder, setPhoto } from "~/lib/photos";
 import { cn } from "~/lib/utils";
 import { nasEnabled } from "~/lib/nas-flag";
+import { ledgerIdentitySnapshot } from "~/lib/nas-sync";
 
 const LABELS: Record<string, string> = {
   id: "身份证-正面",
@@ -126,10 +127,14 @@ export function IdCardSlot({
   }, [open]);
   async function onFile(file: File, kind: "id" | "idBack") {
     if (readOnly || !file || !name) return;
+    const scope = ledgerIdentitySnapshot();
+    if (scope === null) return;
     setBusy(true);
     try {
       const url = await fileToDataUrl(file);
+      if (ledgerIdentitySnapshot() !== scope) throw new Error("台账已切换，请重新选择文件。");
       await setPhoto(name, kind, url);
+      if (ledgerIdentitySnapshot() !== scope) return;
       const saved = (await getPhoto(name, kind)) || url;
       if (kind === "idBack") setBack(saved);
       else setFront(saved);
@@ -341,10 +346,14 @@ function SinglePhotoSlot({
   }, [open]);
   async function onFile(file: File) {
     if (readOnly || !file || !name) return;
+    const scope = ledgerIdentitySnapshot();
+    if (scope === null) return;
     setBusy(true);
     try {
       const dataUrl = await fileToDataUrl(file);
+      if (ledgerIdentitySnapshot() !== scope) throw new Error("台账已切换，请重新选择文件。");
       await setPhoto(name, kind, dataUrl);
+      if (ledgerIdentitySnapshot() !== scope) return;
       const saved = (await getPhoto(name, kind)) || dataUrl;
       setUrl(saved);
       onChanged?.();
