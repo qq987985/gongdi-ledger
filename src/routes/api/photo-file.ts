@@ -27,7 +27,8 @@ export const Route = createFileRoute("/api/photo-file")({
             return new Response(buf, {
               headers: {
                 "content-type": hit.mime,
-                "cache-control": "private, max-age=30",
+                "x-content-type-options": "nosniff",
+                "cache-control": "private, no-store",
                 "content-disposition": `inline; filename*=UTF-8''${encodeURIComponent(hit.file)}`,
               },
             });

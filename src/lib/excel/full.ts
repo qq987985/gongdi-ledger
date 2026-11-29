@@ -1,11 +1,10 @@
 import type * as XLSX from "xlsx";
 import { uid } from "../utils";
-import { getWageAt, monthPay } from "../wage";
+import { getWageAt, monthPay, round2 } from "../wage";
+import { AMBIGUOUS_NAME_REMARK, indexPeopleByName, summarizeYear } from "../attendance-summary";
 import { hasContent } from "../work";
-import { daysBetween, paymentsInYear } from "../dates";
-// 姓名比较键的唯一实现（A-1）：导出件的「汇总 / 工天加班」按姓名匹配人员与发放，
-// 两侧都要过 nameKey（否则同一个人年度表一行、这张 sheet 又是另一套数字）
-import { nameKey, ownerKey } from "../receiver";
+import { daysBetween } from "../dates";
+import { nameKey } from "../receiver";
 import type {
   AttendanceRow,
   Expense,
@@ -21,7 +20,7 @@ import {
   cellStr,
   contractFilesCell,
   detectWorkbookYear,
-  isDerivedSheet,
+  isInsuranceSheet,
   isTotalRow,
   normalizeDate,
   normalizeEndDate,
@@ -35,7 +34,7 @@ import {
   utils,
   type Row,
 } from "./common";
-import { attFromRow } from "./attendance";
+import { attendanceSheetRows, attFromRow, requireAttendanceMonth } from "./attendance";
 import { expenseSheetAoa, parseExpenseWorksheet } from "./expenses";
 import { paymentSheetAoa, rowToPayment } from "./payments";
 import { peopleSheetAoa, rowToPerson } from "./people";
@@ -57,21 +56,29 @@ export function parseFullAttendanceWorkbook(buf: ArrayBuffer | Uint8Array, fallb
   const year = detectWorkbookYear(wb, fallbackYear);
   const expName = wb.SheetNames.find((n) => n.includes("报销"));
   const expenses = expName ? parseExpenseWorksheet(wb.Sheets[expName], year) : [];
-  const peopleName = wb.SheetNames.find((n) => n.includes("人员")) || wb.SheetNames[0];
-  const people = sheetRecords(wb.Sheets[peopleName]).map(rowToPerson).filter((x): x is Person => Boolean(x));
+  const peopleName = wb.SheetNames.find((n) => !isInsuranceSheet(n) && n.includes("人员"));
+  // 老式名单可能只有 Sheet1。拿人员专属列辨认，避免把考勤、保单或收款表当作花名册。
+  const first = wb.SheetNames.find((n) => !isInsuranceSheet(n) && !n.includes("说明"));
+  const candidate = peopleName || first;
+  const source = candidate ? sheetRecords(wb.Sheets[candidate]) : [];
+  const rosterHeaders = ["身份证号", "身份证", "IC卡号", "人员编号", "联系电话", "日工资", "银行卡号", "工资历史"];
+  const people = peopleName || (source[0] && rosterHeaders.some((k) => k in source[0]))
+    ? source.map((row) => rowToPerson(row)).filter((x): x is Person => Boolean(x))
+    : [];
   const teamSheet = wb.Sheets["班组列表"];
   const teams = teamSheet ? mergeTeams([], sheetToRows(teamSheet).map((row) => ({
     id: pick(row, ["班组编号"]), name: pick(row, ["班组名称"]),
   }))).teams : [];
   const attendance: AttendanceRow[] = [];
   for (const name of wb.SheetNames) {
-    if (isDerivedSheet(name) && !/\d+\s*月/.test(name)) continue;
     const monthMatch = name.match(/(\d+)\s*月/);
     if (!monthMatch) continue;
-    const month = Number(monthMatch[1]);
+    const rows = attendanceSheetRows(name, wb.Sheets[name]);
+    if (!rows.length) continue;
+    const month = requireAttendanceMonth(Number(monthMatch[1]), name);
     // sheet 名里带年份（如「2025年3月考勤」）时以它为准，否则跨年度总台账会把所有年份都算成第一年
     const sheetYear = name.match(/(20\d{2})/);
-    for (const row of sheetRecords(wb.Sheets[name])) {
+    for (const row of rows) {
       const rec = attFromRow(row, sheetYear ? Number(sheetYear[1]) : year, month);
       if (rec) attendance.push(rec);
     }
@@ -194,6 +201,7 @@ export function buildFullWorkbook(args: FullWorkbookArgs): XLSX.WorkBook {
       ? monthArg
       : Array.from({ length: 12 }, (_, i) => ({ year, month: i + 1 }));
   const yearSet = [...new Set(monthList.map((x) => x.year))].sort((a, b) => a - b);
+  const peopleByName = indexPeopleByName(people);
   const singleYear = yearSet.length <= 1;
   if (!skipPeople) utils.book_append_sheet(wb, sheetFromAoa(peopleSheetAoa(people)), "人员信息");
   if (!skipPeople && (args.teams || []).length) utils.book_append_sheet(wb, sheetFromAoa([
@@ -208,7 +216,12 @@ export function buildFullWorkbook(args: FullWorkbookArgs): XLSX.WorkBook {
       ["序号", "姓名", "班组", "出勤天数", "加班小时", "补助", "扣款", "餐补", "计薪", "工资", "加班费", "应发工资", "加班规则", "备注"],
     ];
     monthRows.forEach((a, i) => {
-      const p = people.find((x) => nameKey(x.name) === nameKey(a.name));
+      const p = peopleByName.get(nameKey(a.name));
+      if (p === null) {
+        aoa.push([i + 1, a.name, a.team, a.days || "", a.otHours || "", a.allowance || "", a.deduction || "",
+          "", AMBIGUOUS_NAME_REMARK, "", "", "", "", a.remark || ""]);
+        return;
+      }
       const wage = getWageAt(p, y, m);
       const calc = monthPay(a, wage);
       aoa.push([
@@ -256,10 +269,7 @@ export function buildFullWorkbook(args: FullWorkbookArgs): XLSX.WorkBook {
     const cwb = buildContractWorkbook({ contracts, entries: contractEntries });
     for (const name of cwb.SheetNames) utils.book_append_sheet(wb, cwb.Sheets[name], name);
   }
-  const earliestYear = yearSet.length ? Math.min(...yearSet) : year;
   for (const y of yearSet) {
-    // 无日期的旧发放只归最早一年，避免每年汇总重复出现
-    const yearPays = paymentsInYear(payments, y, earliestYear);
     const sumAoa: unknown[][] = [
       [`${y}年度工资汇总表`],
       [
@@ -267,28 +277,6 @@ export function buildFullWorkbook(args: FullWorkbookArgs): XLSX.WorkBook {
         "9月", "10月", "11月", "12月", "全年合计", "已发放金额", "未发放金额", "发放状态",
       ],
     ];
-    // 汇总/工天加班的人列必须与月表同口径（hasAttContent）：只填备注的人
-    // 在月表里有这一行，汇总表里也得有他，否则同一个工作簿里两处对不上
-    const workers = people.filter((p) =>
-      attendance.some((a) => a.year === y && nameKey(a.name) === nameKey(p.name) && hasAttContent(a)),
-    );
-    workers.forEach((p, i) => {
-      const months: (number | string)[] = [];
-      for (let m = 1; m <= 12; m++) {
-        const a = attendance.find((x) => x.year === y && x.month === m && nameKey(x.name) === nameKey(p.name));
-        const wage = getWageAt(p, y, m);
-        months.push(monthPay(a, wage).pay);
-      }
-      const total = months.reduce<number>((s, n) => s + (n as number), 0);
-      const paid = yearPays.filter((x) => ownerKey(x) === nameKey(p.name) && x.date).reduce((s, x) => s + x.amount, 0);
-      const unpaid = total - paid;
-      const status = total === 0 ? "未计" : unpaid <= 0 ? "已结清" : paid > 0 ? "部分发放" : "未发放";
-      sumAoa.push([
-        i + 1, p.name, p.team, ...months.map((n) => n || ""), total || "", paid || "",
-        unpaid || "", status,
-      ]);
-    });
-    utils.book_append_sheet(wb, sheetFromAoa(sumAoa), singleYear ? "汇总" : `${y}年汇总`);
     const workAoa: unknown[][] = [
       [`${y}年度工天加班汇总表`],
       [
@@ -298,20 +286,23 @@ export function buildFullWorkbook(args: FullWorkbookArgs): XLSX.WorkBook {
         "12月工天", "12月加班", "全年工天", "全年加班",
       ],
     ];
-    workers.forEach((p, i) => {
-      const cells: (number | string)[] = [];
-      let daysSum = 0;
-      let otSum = 0;
-      for (let m = 1; m <= 12; m++) {
-        const a = attendance.find((x) => x.year === y && x.month === m && nameKey(x.name) === nameKey(p.name));
-        const d = a?.days || 0;
-        const o = a?.otHours || 0;
-        daysSum += d;
-        otSum += o;
-        cells.push(d || "", o || "");
-      }
-      workAoa.push([i + 1, p.name, p.team, ...cells, daysSum || "", otSum || ""]);
-    });
+    // 工资表含当年只有已发记录的人；工天表只列有考勤内容的档案，含纯备注。
+    const { rows } = summarizeYear({ people, attendance, payments, year: y, fallbackYear: year });
+    for (const row of rows) {
+      const { person, months } = row;
+      const total = round2(row.yearPayAmt);
+      const paid = round2(row.paid);
+      const unpaid = round2(row.unpaid);
+      const status = total === 0 ? "未计" : unpaid <= 0 ? "已结清" : paid > 0 ? "部分发放" : "未发放";
+      sumAoa.push([
+        sumAoa.length - 1, person.name, person.team, ...months.map((m) => round2(m.pay) || ""), total || "", paid || "", row.ambiguous ? "" : unpaid || "", row.remark || status,
+      ]);
+      if (!row.worked) continue;
+      workAoa.push([
+        workAoa.length - 1, row.ambiguous ? `${person.name}（${row.remark}）` : person.name, person.team, ...months.flatMap((m) => [m.days || "", m.otHours || ""]), row.yearDays || "", row.yearOt || "",
+      ]);
+    }
+    utils.book_append_sheet(wb, sheetFromAoa(sumAoa), singleYear ? "汇总" : `${y}年汇总`);
     utils.book_append_sheet(wb, sheetFromAoa(workAoa), singleYear ? "工天加班" : `${y}年工天加班`);
   }
   return wb;

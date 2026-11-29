@@ -1,9 +1,12 @@
 import type * as XLSX from "xlsx";
+import { nameKey } from "../receiver";
 import { uid } from "../utils";
 import { normalizeIdDate, parseIdCard } from "../idcard";
 import type { Person, WageHistory } from "../types";
 import {
+  hasPolicyColumns,
   isTotalRow,
+  isInsuranceSheet,
   normalizeDate,
   noteSheet,
   parseNumber,
@@ -64,44 +67,51 @@ function wageHistoryCell(list: WageHistory[] | undefined): string {
     })),
   );
 }
-export function rowToPerson(row: Row): Person | null {
+export function rowToPerson(row: Row, previous?: Person): Person | null {
   const name = pick(row, ["姓名", "name"]);
-  if (!name || isTotalRow(name) || name.includes("使用说明") || name === "人员信息表") return null;
-  const idCard = pick(row, ["身份证号", "身份证", "idCard"]);
+  if (!name || hasPolicyColumns(row) || isTotalRow(name) || name.includes("使用说明") || name === "人员信息表") return null;
+  // 没有该列的简表只修改提供的字段。列存在时沿用完整表的空值和 0 语义。
+  function field<K extends keyof Person>(key: K, columns: string[], parse: (value: string) => Person[K]): Person[K] {
+    if (previous && !columns.some((column) => Object.hasOwn(row, column))) return previous[key];
+    return parse(pick(row, columns));
+  }
+  const raw = (value: string) => value;
+  const idColumns = ["身份证号", "身份证", "idCard"];
+  const idCard = field("idCard", idColumns, raw);
   const parsed = parseIdCard(idCard);
   return {
-    id: uid(),
-    name,
-    team: pick(row, ["班组", "team"]),
-    personNo: pick(row, ["IC卡号", "IC卡", "人员编号", "personNo"]),
-    idCard,
-    gender: parsed.gender || pick(row, ["性别"]),
-    age: parsed.age,
-    birthday: parsed.birthday,
-    phone: pick(row, ["联系电话", "手机号", "电话"]),
-    dailyWage: parseNumber(pick(row, ["日工资", "dailyWage"])),
-    monthWage: parseNumber(pick(row, ["月工资", "monthWage"])),
-    payType: /月/.test(pick(row, ["计薪方式", "计薪", "payType"])) ? "month" : "day",
-    otRule: pick(row, ["加班规则", "计算加班规则", "otRule"]),
-    mealAllowance: parseNumber(pick(row, ["餐补/天", "餐补", "mealAllowance"])),
-    wageHistory: parseWageHistoryCell(pick(row, ["工资历史", "调薪历史", "wageHistory"])),
-    bank: pick(row, ["开户行", "bank"]),
-    cardNo: pick(row, ["银行卡号", "卡号", "cardNo"]),
-    address: pick(row, ["户籍地址", "户籍地地址", "户籍地", "address"]),
-    idIssuer: pick(row, ["身份证签发机关", "签发机关"]),
-    idValidFrom: normalizeIdDate(pick(row, ["身份证有效期开始时间", "身份证有效期开始", "有效期开始"])),
-    idValidTo: normalizeIdDate(
-      pick(row, ["身份证有效期结束时间", "身份证有效期结束", "有效期结束", "有效期截止"]),
-      true,
-    ),
-    remark: pick(row, ["备注"]),
+    id: uid(), name, idCard,
+    team: field("team", ["班组", "team"], raw),
+    personNo: field("personNo", ["IC卡号", "IC卡", "人员编号", "personNo"], raw),
+    gender: field("gender", ["性别", ...idColumns], () => parsed.gender || pick(row, ["性别"])),
+    age: field("age", idColumns, () => parsed.age),
+    birthday: field("birthday", idColumns, () => parsed.birthday),
+    phone: field("phone", ["联系电话", "手机号", "电话"], raw),
+    dailyWage: field("dailyWage", ["日工资", "dailyWage"], parseNumber),
+    monthWage: field("monthWage", ["月工资", "monthWage"], parseNumber),
+    payType: field("payType", ["计薪方式", "计薪", "payType"], (value) => /月|^month$/.test(value) ? "month" : "day"),
+    otRule: field("otRule", ["加班规则", "计算加班规则", "otRule"], raw),
+    mealAllowance: field("mealAllowance", ["餐补/天", "餐补", "mealAllowance"], parseNumber),
+    wageHistory: field("wageHistory", ["工资历史", "调薪历史", "wageHistory"], parseWageHistoryCell),
+    bank: field("bank", ["开户行", "bank"], raw),
+    cardNo: field("cardNo", ["银行卡号", "卡号", "cardNo"], raw),
+    address: field("address", ["户籍地址", "户籍地地址", "户籍地", "address"], raw),
+    idIssuer: field("idIssuer", ["身份证签发机关", "签发机关"], raw),
+    idValidFrom: field("idValidFrom", ["身份证有效期开始时间", "身份证有效期开始", "有效期开始"], (value) => normalizeIdDate(value)),
+    idValidTo: field("idValidTo", ["身份证有效期结束时间", "身份证有效期结束", "有效期结束"], (value) => normalizeIdDate(value, true)),
+    remark: field("remark", ["备注"], raw),
   };
 }
 
-export function parsePeopleSheet(buf: ArrayBuffer | Uint8Array): Person[] {
+export function parsePeopleSheet(buf: ArrayBuffer | Uint8Array, existing: Person[] = []): Person[] {
   const wb = readWb(buf);
-  const preferred = wb.SheetNames.find((n) => n.includes("人员")) || wb.SheetNames[0];
-  return sheetRecords(wb.Sheets[preferred]).map(rowToPerson).filter((x): x is Person => Boolean(x));
+  const sheets = wb.SheetNames.filter((name) => !isInsuranceSheet(name) && !/说明|考勤|发放记录|报销单|合同管理表|工天加班|汇总/.test(name));
+  const preferred = sheets.find((n) => n.includes("人员")) || sheets[0];
+  if (!preferred) return [];
+  const byName = new Map(existing.map((p) => [nameKey(p.name), p]));
+  return sheetRecords(wb.Sheets[preferred])
+    .map((row) => rowToPerson(row, byName.get(nameKey(pick(row, ["姓名", "name"])))))
+    .filter((p): p is Person => p !== null);
 }
 export const DEMO_PEOPLE: unknown[][] = [
   [
@@ -131,6 +141,7 @@ export function peopleTemplateWb(): XLSX.WorkBook {
       "2. 带 * 必填：姓名、班组。按工天填日工资，按月填月工资。",
       "3. 计薪方式填「按工天」或「按月」。加班规则：按小时:25 或 折算:8，也可空。",
       "4. 身份证号会自动生成性别、年龄、生日。",
+      "覆盖已有人员时，文件缺少的列保留原值。文件里存在但留空的列按空值处理。人员名册与参保名单独立维护。",
       "5. 网页可先创建班组，再在新增/编辑人员时选择；导入的班组会保留并出现在选择列表中。",
     ]),
     "填写说明",

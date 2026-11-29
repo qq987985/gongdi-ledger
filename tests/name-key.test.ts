@@ -180,9 +180,11 @@ test("A-1 源码守卫：年度汇总/Excel 汇总/工资条的姓名比较必�
     false,
     "年度汇总里不许再出现裸的姓名比较",
   );
-  // Excel 整本导出的汇总/工天加班：按姓名匹配人员与发放
+  // Excel 月表两侧按姓名键匹配；年度派生表走年度汇总并识别同名档案。
   const full = await read("src/lib/excel/full.ts");
-  expectMinHits("A-1 excel/full 的姓名键调用点", countHits(full, /nameKey\(|ownerKey\(/), 5, "现有 5 处");
+  assert.match(full, /indexPeopleByName\(people\)/);
+  assert.match(full, /peopleByName\.get\(nameKey\(a.name\)\)/, "月表按规范化姓名读取唯一档案");
+  assert.match(full, /summarizeYear\(\{/, "Excel 年度汇总复用姓名键关联与发放口径");
   assert.equal(/x\.name === p\.name|x\.owner === p\.name/.test(full), false, "full.ts 里不许再出现裸姓名比较");
   // 工资条（单人视角）：第 3/4 套收款人判定已收敛
   const query = stripLineComments(await read("src/routes/query.tsx") + "\n" + await read("src/lib/query-data.ts"));

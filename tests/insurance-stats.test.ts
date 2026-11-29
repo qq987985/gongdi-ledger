@@ -13,6 +13,8 @@ import {
   leaderBuckets,
   leaderSummary,
   linkedPolicyTargets,
+  policyPairs,
+  canPairPolicies,
   memberCalc,
   memberStats,
 } from "../src/lib/insurance-stats";
@@ -149,6 +151,37 @@ test("决策三：互挂目标的双向计算走唯一实现（页面 syncLinked
     ["B"],
     "不相关的保单不进来",
   );
+});
+
+test("组合险配对同时检查出向和入向，只让一个搭档共享人员", () => {
+  const policies = [
+    { id: "A", linkedPolicyId: "" },
+    { id: "B", linkedPolicyId: "C" },
+    { id: "C", linkedPolicyId: "" },
+    { id: "D", linkedPolicyId: "" },
+  ];
+  const single = policyPairs(policies);
+  assert.deepEqual(linkedPolicyTargets(policies, "C"), ["B"], "历史单向互认");
+  assert.deepEqual(linkedPolicyTargets(policies, "B"), ["C"]);
+  assert.equal(canPairPolicies(single, "A", "B"), false);
+  assert.equal(canPairPolicies(single, "A", "C"), false, "只有入向也已被占用");
+  assert.equal(canPairPolicies(single, "C", "B"), true);
+  assert.equal(canPairPolicies(single, "B", "D"), true, "已有搭档可换到空闲目标");
+  assert.equal(canPairPolicies(single, "", "D"), true, "新保单可选择空闲目标");
+  assert.equal(canPairPolicies(single, "D", "D"), false);
+  const crossed = policies.map((p) => p.id === "A" ? { ...p, linkedPolicyId: "B" } : p);
+  const conflicted = policyPairs(crossed);
+  for (const id of ["A", "B", "C"]) {
+    assert.equal(conflicted.get(id)?.conflict, true);
+    assert.deepEqual(linkedPolicyTargets(crossed, id), [], "链条的端点也不可覆盖其他名单");
+    assert.equal(canPairPolicies(conflicted, id, "D"), false, "三方冲突必须先解除再换搭档");
+  }
+  assert.equal(conflicted.get("D")?.conflict, false);
+  for (const linkedPolicyId of ["不存在", "A"]) {
+    const invalid = [{ id: "A", linkedPolicyId }];
+    assert.deepEqual(linkedPolicyTargets(invalid, "A"), []);
+    assert.equal(policyPairs(invalid).get("A")?.conflict, true);
+  }
 });
 
 test("决策三：互挂两张保单时各自人数/保费与「单张时」一致（不去重），标注文案存在", () => {

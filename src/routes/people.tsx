@@ -1,3 +1,4 @@
+import { ExportLink } from "~/components/export-link";
 import * as React from "react";
 import { CalendarDays, History } from "lucide-react";
 import { toast } from "sonner";
@@ -19,6 +20,7 @@ import { parseDateYmd } from "~/lib/dates";
 import { wageLabel, parseOtRule } from "~/lib/wage";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
+import { nameKey } from "~/lib/receiver";
 import { confirmBatchDelete, toggleSel, uid } from "~/lib/utils";
 import { useGuardedClose } from "~/lib/confirm-close";
 import { ALL_BUCKETS, bucketRaw, groupBuckets, inBucket } from "~/lib/buckets";
@@ -138,12 +140,12 @@ function PeoplePage() {
               <ScanPhotosButton names={people.map((p) => p.name)} onDone={() => setPhotoTick((n) => n + 1)} />
             </Can>
             <TplLink href="/api/file/people-template" filename="人员导入模板.xlsx" />
-            <a
+            <ExportLink
               className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft"
-              href="/api/file/people-export"
+              kind="people-export"
             >
               导出人员名单
-            </a>
+            </ExportLink>
             {/* 打印是只读操作：入口只按 people.view（页面本身）控制，不看能不能编辑 */}
             <Button variant="outline" type="button" disabled={!filtered.length} onClick={() => window.print()}>
               打印人员名单
@@ -341,17 +343,16 @@ function PeoplePage() {
               // 宁可什么都不做 + 明确提示，也绝不弹「已保存」（A 组报告第 17 项）
               if (blockedWrite("people.edit", permLabel("people.edit"))) return false;
               if (ledgerIdentitySnapshot() !== editorIdentity) { toast.error("台账正在切换或加载，请稍后重试"); return false; }
-              // 同名统一口径（总览/Excel/考勤都按姓名匹配）：新增与改名都拦截，避免一人多档
-              const dupName = people.some((x) => x.name === p.name && (!editing || x.id !== editing.id));
-              if (dupName) {
-                toast.error("已有同名人员，请改名或直接编辑原记录");
-                return false;
-              }
               if (creating) {
+                if (people.some((person) => nameKey(person.name) === nameKey(p.name))) {
+                  toast.error("已有同名人员，请改名或直接编辑原记录");
+                  return false;
+                }
                 addPerson(p);
                 toast.success("已添加");
               } else {
-                upsert(p);
+                const saved = upsert(p);
+                if (!saved.ok) { toast.error(saved.error || "人员保存失败"); return false; }
                 toast.success("已保存");
               }
               closeEditor();
@@ -755,7 +756,7 @@ function PersonEditor({
           </div>
         ) : (
           <p className="mt-4 text-xs text-muted">
-            先填姓名再上传。身份证格子正面、反面各一张小图，点小图可放大查看。也可直接拷到 NAS：data/photos/id，文件名「张三-身份证-正面.jpg」「张三-身份证-反面.jpg」。编辑老档案时照片挂在档案原姓名下，改名保存后请重传。改名会同步改掉考勤、发放、保险参保人、报销人里的姓名（历史记录一起改，不会脱钩），照片文件名不变，所以要重传。
+            先填姓名再上传。身份证格子正面、反面各一张小图，点小图可放大查看。也可直接拷到 NAS：data/photos/id，文件名「张三-身份证-正面.jpg」「张三-身份证-反面.jpg」。编辑老档案时照片挂在档案原姓名下，改名保存后请重传。改名会同步更新考勤、发放和报销人里的姓名。参保人员在「团体保险」中单独维护。
           </p>
         )}
       </div>

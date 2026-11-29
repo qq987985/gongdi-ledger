@@ -11,7 +11,7 @@ import http from "node:http";
 import { readFile } from "node:fs/promises";
 import { logServer } from "../log.server";
 import { appendUpdateLog } from "./log";
-import { DEFAULT_IMAGE, HELPER_NAME, SOCK } from "./consts";
+import { DEFAULT_IMAGE, HELPER_NAME, HELPER_OWNER, SOCK } from "./consts";
 
 /**
  * 把 Docker 的 `{"message":"..."}` 错误体取成一句话给人看（原来直接把整段 JSON 抛出去，
@@ -60,7 +60,7 @@ export function dockerReq(
         res.on("end", () => {
           const raw = Buffer.concat(chunks).toString("utf8");
           if ((res.statusCode || 0) >= 300)
-            return reject(new Error(dockerMessage(raw) || String(res.statusCode)));
+            return reject(Object.assign(new Error(dockerMessage(raw) || String(res.statusCode)), { statusCode: res.statusCode }));
           if (opts.stream) {
             for (const line of raw.split("\n").filter(Boolean))
               try {
@@ -192,23 +192,61 @@ export function pickRemovableImages(
  * 但它作为「已停止的容器」仍会被 Docker 记着，于是它那个镜像永远删不掉（几百 MB）。
  * 规则：正在跑的容器一律算占用；已退出的更新容器不算占用（它随时可以被删）。
  */
-export function usedImageIdsOf(containers: { ImageID?: string; Image?: string; State?: string; Names?: string[] }[]): string[] {
+export function usedImageIdsOf(containers: { Id?: string; ImageID?: string; Image?: string; State?: string }[], exitedHelperId?: string): string[] {
   const out: string[] = [];
   for (const c of containers || []) {
-    const names = (c?.Names || []).map((n) => String(n || "").replace(/^\//, ""));
-    const isHelper = names.includes(HELPER_NAME);
-    if (isHelper && String(c?.State || "") !== "running") continue; // 已退出的更新容器不占镜像
+    if (exitedHelperId && c.Id === exitedHelperId && c.State === "exited") continue;
     const id = String(c?.ImageID || c?.Image || "");
     if (id) out.push(id);
   }
   return out;
 }
 
-/** 本地是否有一个已经退出、可以随手删掉的更新容器 */
+type Helper = { Id?: string; Name?: string; State?: { Status?: string; Running?: boolean }; Config?: { Labels?: Record<string, string>; Image?: string; Cmd?: string[]; Env?: string[] } };
+
+export function ownsUpdateHelper(helper: Helper, ownerName: string) {
+  if (!ownerName || helper.Name !== "/" + HELPER_NAME || !helper.Id) return false;
+  const config = helper.Config;
+  if (config?.Labels?.[HELPER_OWNER] !== undefined) return config.Labels[HELPER_OWNER] === ownerName;
+  // 旧版本没有标签。任务必须指向本应用，且实际运行本工具的一次性内联更新脚本。
+  const cmd = config?.Cmd;
+  if (cmd?.length !== 3 || cmd[0] !== "node" || cmd[1] !== "-e" ||
+      !cmd[2]?.includes("process.env.GONGDI_JOB") || !cmd[2].includes(".gondi-next.json")) return false;
+  try {
+    const job = JSON.parse(config?.Env?.find((e) => e.startsWith("GONGDI_JOB="))?.slice(11) || "");
+    return job.name === ownerName && /^[a-f0-9]{64}$/.test(job.oldId) && Boolean(config?.Image) && job.create?.Image === config?.Image;
+  } catch { return false; }
+}
+
+export async function inspectUpdateHelper(): Promise<Helper | null> {
+  try { return await dockerReq("GET", `/containers/${HELPER_NAME}/json`); }
+  catch (err) { if ((err as { statusCode?: number }).statusCode === 404) return null; throw err; }
+}
+
+export function exitedUpdateHelper(helper: Helper | null, ownerName: string) {
+  return helper && ownsUpdateHelper(helper, ownerName) && helper.State?.Status === "exited" &&
+    helper.State.Running === false ? helper.Id : undefined;
+}
+
+export async function removePreviousHelper(ownerName: string) {
+  const helper = await inspectUpdateHelper();
+  if (!helper) return;
+  if (!ownsUpdateHelper(helper, ownerName)) throw new Error("更新助手名称已被其他容器占用，请检查 Docker 容器名称");
+  const id = exitedUpdateHelper(helper, ownerName);
+  if (!id) throw new Error("已有更新助手正在准备或执行，稍后再试");
+  await dockerReq("DELETE", `/containers/${encodeURIComponent(id)}`);
+}
+
+async function currentExitedHelper() {
+  const helper = await inspectUpdateHelper();
+  if (!helper) return;
+  const me = await selfContainer();
+  return exitedUpdateHelper(helper, String(me?.Name || "").replace(/^\//, ""));
+}
+
 export async function staleHelperContainer(): Promise<boolean> {
   try {
-    const j = await dockerReq("GET", `/containers/${HELPER_NAME}/json`);
-    return Boolean(j?.State) && j.State.Running === false;
+    return Boolean(await currentExitedHelper());
   } catch {
     return false;
   }
@@ -221,7 +259,9 @@ export async function listLocalImages(): Promise<{ images: LocalImage[]; removab
     dockerReq("GET", "/containers/json?all=1"),
     selfContainer().catch(() => null),
   ]);
-  const usedIds = usedImageIdsOf(containers || []);
+  const helper = (containers || []).some((c: { Names?: string[] }) => c.Names?.includes("/" + HELPER_NAME))
+    ? await inspectUpdateHelper().catch(() => null) : null;
+  const usedIds = usedImageIdsOf(containers || [], exitedUpdateHelper(helper, String(me?.Name || "").replace(/^\//, "")));
   const currentId = String(me?.Image || "");
   const all: LocalImage[] = (raw || [])
     .filter((img: any) => (img?.RepoTags || []).some((t: string) => t && /gongdi-ledger/i.test(t)))
@@ -248,9 +288,9 @@ export async function pruneLocalImages(): Promise<{
   // 清理镜像时顺手把它删掉，否则它会把「上一次更新用的那个镜像」一直占住。
   let helperRemoved = false;
   try {
-    const j = await dockerReq("GET", `/containers/${HELPER_NAME}/json`);
-    if (j?.State && j.State.Running === false) {
-      await dockerReq("DELETE", `/containers/${HELPER_NAME}?force=true`);
+    const id = await currentExitedHelper();
+    if (id) {
+      await dockerReq("DELETE", `/containers/${encodeURIComponent(id)}`);
       helperRemoved = true;
       await appendUpdateLog("[应用] 已删除更新容器 gongdi-updater（它只是一次性的临时容器）");
     }
@@ -263,7 +303,7 @@ export async function pruneLocalImages(): Promise<{
   let freed = 0;
   for (const img of removable) {
     try {
-      await dockerReq("DELETE", `/images/${encodeURIComponent(img.id)}?force=1&noprune=1`);
+      await dockerReq("DELETE", `/images/${encodeURIComponent(img.id)}?noprune=1`);
       removed.push(img);
       freed += img.size;
     } catch (e) {

@@ -211,12 +211,13 @@ test("B15 落盘记录：金额已 round2、发放方可跟随筛选、备注默
   }
 });
 
-test("B15 脏数据：人员表里有同名行时只生成一条（宁可少一条，也不把这笔钱记两遍）", () => {
+test("B15 脏数据：人员表里有同名档案时不猜测金额或生成待发", () => {
   const { people, attendance, payments } = ledger();
   const dup = [...people, person({ id: "p1-dup", name: "张三", dailyWage: 999 })];
   const plan = planPendingBatch({ people: dup, attendance, payments, year: YEAR });
-  assert.equal(plan.items.filter((x) => x.owner === "张三").length, 1, "同名只生成一条待发放");
-  assert.equal(plan.items.length, 2);
+  assert.equal(plan.items.filter((x) => x.owner === "张三").length, 0, "同名不能自动生成待发放");
+  assert.deepEqual(plan.ambiguous, ["张三"]);
+  assert.equal(plan.items.length, 1);
 });
 
 /* ＝＝ 静态守卫：页面不许自己实现「应发」 ＝＝ */

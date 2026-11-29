@@ -1,3 +1,4 @@
+import { resourceMatchesBook } from "./book-resource";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { mkdir, readFile, rm, writeFile, rename } from "node:fs/promises";
@@ -355,8 +356,10 @@ async function tenantFromSnapshot(request: Request, data: AccountsFile, broken: 
 function rejectContextChange(request: Request, tenant: Tenant): Response | null {
   const bookId = request.headers.get("x-expected-book");
   const userId = request.headers.get("x-expected-user");
-  if ((bookId === null || bookId === tenant.bookId) && (userId === null || userId === tenant.user?.id)) return null;
-  return Response.json({ error: "当前账号或台账已在其他页面切换，请重新打开当前台账。", contextChanged: true }, { status: 412 });
+  const headersMatch = (bookId === null || bookId === tenant.bookId) && (userId === null || userId === tenant.user?.id);
+  const linkMatches = request.method !== "GET" || resourceMatchesBook(new URL(request.url), tenant.user?.id, tenant.bookId);
+  if (headersMatch && linkMatches) return null;
+  return Response.json({ error: "当前账号或台账已在其他页面切换，请重新打开当前台账。", contextChanged: true }, { status: 412, headers: { "cache-control": "no-store" } });
 }
 
 function cookieHeaders(user: UserRecord, bookId: string, token: string): string[] {

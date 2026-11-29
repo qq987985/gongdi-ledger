@@ -1,3 +1,4 @@
+import { ExportLink } from "~/components/export-link";
 import * as React from "react";
 import { Plus } from "lucide-react";
 import { toast } from "sonner";
@@ -14,6 +15,7 @@ import { ExpensePayoutList } from "~/components/expense-payout-list";
 import { useExpensePayout } from "~/components/use-expense-payout";
 import { expensePayoutBatches } from "~/lib/expense-payout";
 import { ledgerContextSnapshot } from "~/lib/nas-sync";
+import { currentBookOwnerKey } from "~/lib/book-request";
 import { withLedgerUndo } from "~/lib/ledger-undo";
 import { ExpenseEditor } from "~/components/expense-editor";
 import { useApp } from "~/lib/store";
@@ -22,6 +24,7 @@ import { localToday } from "~/lib/dates";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { ALL_BUCKETS } from "~/lib/buckets";
+import type { Expense } from "~/lib/types";
 import { claimantBuckets, expensePrintRows, expenseTotals, filterExpenses } from "~/lib/expenses-stats";
 
 function emptyExpense(year: number): any {
@@ -78,7 +81,7 @@ function Mini({ label, value, hint }: { label: string; value: number; hint?: str
   );
 }
 function ExpensesPage() {
-  const { payoutBatch } = Route.useSearch();
+  const { payoutBatch, expenseId, sourceBook } = Route.useSearch();
   const { year, expenses, upsertExpense, removeExpenses, people } = useApp();
   const list = expenses || [];
   const names = uniqueNames(people, list);
@@ -93,11 +96,12 @@ function ExpensesPage() {
   const [editingContext, setEditingContext] = React.useState<string | null>(null);
   const [editingKey, setEditingKey] = React.useState("");
   const editingKeyRef = React.useRef("");
-  const openedPayoutLink = React.useRef<string | undefined>(undefined);
+  const openedLink = React.useRef("");
   const clearSelection = React.useCallback(() => setSelected([]), []);
   const payout = useExpensePayout(clearSelection);
   React.useEffect(() => {
     setSelected([]); setEditing(null); setCreating(false); editingKeyRef.current = "";
+    return () => { editingKeyRef.current = ""; };
   }, [payout.context]);
   function startEditing(row: any, isNew: boolean) {
     if (blockedWrite("expenses.edit", permLabel("expenses.edit"))) return;
@@ -111,20 +115,32 @@ function ExpensesPage() {
   const canEditExpense = useCanSave("expenses.edit");
   const canDeleteExpense = useCanSave("expenses.delete");
   React.useEffect(() => {
-    if (!payoutBatch) {
-      openedPayoutLink.current = undefined;
+    if (!payoutBatch && !expenseId) {
+      openedLink.current = "";
       return;
     }
-    if (!canViewExpense || payout.context === null || payout.busy || openedPayoutLink.current === payoutBatch) return;
-    openedPayoutLink.current = payoutBatch;
-    setView("batches");
+    const owner = currentBookOwnerKey();
+    const target = JSON.stringify([sourceBook && owner, sourceBook, payoutBatch, expenseId]);
+    if (!canViewExpense || payout.context === null || payout.busy || openedLink.current === target) return;
+    openedLink.current = target;
+    if (sourceBook !== undefined && sourceBook !== owner) {
+      toast.error("这条影像链接属于其他台账，请从当前台账的影像资料重新打开。");
+      return;
+    }
+    setView(payoutBatch ? "batches" : "details");
     setScope("all");
     setQ("");
     setStatus("all");
     setClaimant(ALL_BUCKETS);
     setSelected([]);
-    payout.open([], payoutBatch);
-  }, [payoutBatch, canViewExpense, payout]);
+    if (payoutBatch) payout.open([], payoutBatch);
+    else {
+      const row = list.find((item) => item.id === expenseId);
+      if (row && canEditExpense) startEditing(row, false);
+      else if (row) setQ(row.name);
+      else toast.error("这笔报销已移除，请核对当前明细。");
+    }
+  }, [payoutBatch, expenseId, sourceBook, canViewExpense, canEditExpense, list, payout]);
   const [printStatus, setPrintStatus] = React.useState("未报销");
   const [printVoucher, setPrintVoucher] = React.useState(false);
   const [printSingle, setPrintSingle] = React.useState<any | null>(null);
@@ -195,9 +211,9 @@ function ExpensesPage() {
               <Button type="button" variant="outline" disabled={!canEditExpense || payout.context === null || payout.busy} onClick={() => payout.open([])}>登记收款</Button>
               <TplLink href="/api/file/expense-template" filename="报销单导入模板.xlsx" />
               <ExpenseImport />
-              <a className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" href="/api/file/expense-export">
+              <ExportLink className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" kind="expense-export">
                 导出全部报销
-              </a>
+              </ExportLink>
               <Button
                 type="button"
                 disabled={!canEditExpense}
@@ -286,13 +302,18 @@ function ExpensesPage() {
                 setEditing(null);
                 setCreating(false);
               }}
-              onSave={(row: any) => {
+              onSave={(row: Expense, voucherPeers = []) => {
                 if (blockedWrite("expenses.edit", permLabel("expenses.edit"))) return false;
                 if (editingKeyRef.current !== editingKey || ledgerContextSnapshot() !== editingContext) { toast.error("台账或编辑对象已改变，请重新打开，旧内容没有写入。"); return false; }
-                upsertExpense(row);
-                if (row.id === editing.id) { setEditing(row); setCreating(false); }
-                toast.success("报销已在本机保存，正在同步");
-                return true;
+                const label = voucherPeers.length ? "共用购买凭证" : creating ? "新增报销" : "修改报销";
+                const saved = withLedgerUndo(label, ["expenses"], () => upsertExpense(row, {
+                  expected: creating ? null : editing, voucherPeers,
+                }), "expenses.edit", "报销");
+                if (!saved) { toast.error("所选费用已有改动，本次没有写入。请重新打开核对。"); return false; }
+                setEditing(saved); setCreating(false);
+                if (saved === editing) toast.message("没有改动");
+                else toast.success(voucherPeers.length ? `已为 ${voucherPeers.length + 1} 笔费用共用购买凭证，正在同步` : "报销已在本机保存，正在同步");
+                return saved;
               }}
               onDelete={canDeleteExpense ? () => del([editing.id]) : undefined}
               onPrintSingle={(row: any) => {
@@ -517,7 +538,11 @@ function ExpenseSheets({ rows, showVoucher }: { rows: any[]; showVoucher?: boole
 }
 
 export const Route = createFileRoute("/expenses")({
-  validateSearch: (search: Record<string, unknown>): { payoutBatch?: string } =>
-    typeof search.payoutBatch === "string" && search.payoutBatch.trim() ? { payoutBatch: search.payoutBatch } : {},
+  validateSearch: (search: Record<string, unknown>): { payoutBatch?: string; expenseId?: string; sourceBook?: string } => {
+    const origin = search.sourceBook === undefined ? {} : { sourceBook: typeof search.sourceBook === "string" ? search.sourceBook : "" };
+    if (typeof search.payoutBatch === "string" && search.payoutBatch.trim()) return { ...origin, payoutBatch: search.payoutBatch };
+    if (typeof search.expenseId === "string" && search.expenseId.trim()) return { ...origin, expenseId: search.expenseId };
+    return {};
+  },
   component: ExpensesPage,
 });

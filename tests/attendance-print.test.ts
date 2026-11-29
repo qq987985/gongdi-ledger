@@ -177,7 +177,7 @@ test("年度工资汇总的「未发合计」= 应发合计 − 已发放（页�
   assert.equal(unpaidTotal, round2(YEAR.rows.reduce((s, r) => s + r.unpaid, 0)), "逐行未发之和 == 应发合计 − 已发放");
   const att = read("src/routes/attendance.tsx");
   return att.then((src) => {
-    assert.match(src, /const unpaidTotal = round2\(should - paid\)/, "页面上必须有这一句（打印件不许自己算）");
+    assert.match(src, /unpaid: unpaidTotal/, "未发合计来自年度统计（排除待核对姓名组）");
     assert.match(src, /unpaidTotal=\{unpaidTotal\}/, "未发合计要传给打印件");
   });
 });
@@ -250,7 +250,7 @@ test("考勤月表金额列为合计留宽，行内与页脚共用紧凑金额�
   assert.match(style, /\btext-right\b/);
   assert.match(style, /\bwhitespace-nowrap\b/, "金额不可在逗号处折成两行");
   const month = sheet.slice(sheet.indexOf("export function AttendanceMonthSheet"), sheet.indexOf("export function AttendanceMonthsYearSheet"));
-  const moneyCell = /<td className=[^\n>]*\bMONTH_MONEY_TD\b[^\n>]*>\{money\((r|totals)\.(allowance|deduction|ot|meal|pay)\)\}<\/td>/g;
+  const moneyCell = /<td className=[^\n>]*\bMONTH_MONEY_TD\b[^\n>]*>\{(?:r\.ambiguous \? "—" : )?money\((r|totals)\.(allowance|deduction|ot|meal|pay)\)\}<\/td>/g;
   const cells = [...month.matchAll(moneyCell)];
   expectMinHits("月表紧凑金额格", cells.length, 10, "5 个行内金额 + 5 个合计金额，均保持 money 格式化");
   for (const source of ["r", "totals"])

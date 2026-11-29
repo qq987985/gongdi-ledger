@@ -4,8 +4,10 @@ import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import { Input, Label } from "~/components/ui/input";
 import { WideTable, usePager } from "~/components/wide-table";
-import { Need, Can, useCan } from "~/components/can";
+import { Need, useCanSave } from "~/components/can";
 import { useApp } from "~/lib/store";
+import { captureBookRequest, currentBookOwnerKey } from "~/lib/book-request";
+import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { daysBetween, localToday } from "~/lib/dates";
 import { uid, money } from "~/lib/utils";
 import { round2 } from "~/lib/wage";
@@ -32,12 +34,16 @@ import {
   leaderBuckets,
   leaderSummary as leaderSummaryOf,
   linkedPolicyTargets,
+  policyPairs,
+  canPairPolicies,
+  type PolicyPair,
   memberCalc,
   memberStats,
 } from "~/lib/insurance-stats";
 
 // 统一用 dates.ts 的 localToday()，不再各自手写当天日期
 const today = localToday;
+const PAIR_CONFLICT_HINT = "组合险关系有冲突，人员改动和导入仅保存在当前保单。请编辑保单，选「不组合（单独保单）」并保存，再选择搭档。";
 
 /**
  * 打印件的**单据抬头**（1.8.11）：哪一张保单、哪个班组、什么在保状态。
@@ -112,8 +118,9 @@ function ModalCancelButton({ children }: { children?: React.ReactNode }) {
   );
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+function Modal({ title, onClose, children, dirty = false }: { title: string; onClose: () => void; children: React.ReactNode; dirty?: boolean }) {
   const { markDirty, requestClose } = useGuardedClose(onClose);
+  React.useEffect(() => { if (dirty) markDirty(); }, [dirty, markDirty]);
   return (
     <ModalCloseCtx.Provider value={requestClose}>
       <div className="fixed inset-0 z-50 flex items-end justify-center bg-ink/35 p-0 md:items-center md:p-6" onClick={requestClose}>
@@ -137,18 +144,37 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
 }
 
 function InsurancePage() {
+  const { policyId, policyBook } = Route.useSearch();
+  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
+  const lastIdentity = React.useRef(identity);
+  if (identity !== null) lastIdentity.current = identity;
+  // 同册拉取时保留草稿，换册后重新选择保单和人员。
+  return <InsuranceLedger key={JSON.stringify([lastIdentity.current, policyId, policyBook])} identity={identity} policyId={policyId} policyBook={policyBook} />;
+}
+
+function InsuranceLedger({ identity, policyId, policyBook }: { identity: string | null; policyId?: string; policyBook?: string }) {
   const policies = useApp((s) => s.insurancePolicies || []);
   const members = useApp((s) => s.insuranceMembers || []);
+  const pairs = React.useMemo(() => policyPairs(policies), [policies]);
   const upsertPolicy = useApp((s) => s.upsertPolicy);
   const removePolicies = useApp((s) => s.removePolicies);
   const upsertMember = useApp((s) => s.upsertMember);
   const removeMembers = useApp((s) => s.removeMembers);
   const replaceMembers = useApp((s) => s.replaceMembers);
-  const canEdit = useCan("insurance.edit");
+  const canEdit = useCanSave("insurance.edit");
+
+  function mayWrite() {
+    if (!identity || ledgerIdentitySnapshot() !== identity) {
+      toast.error("台账已切换或正在加载，请稍后重新核对保单。");
+      return false;
+    }
+    return !blockedWrite("insurance.edit", permLabel("insurance.edit"));
+  }
 
   // 挂钩的保单共用一套名单：把某个保单的人员清单同步到所有与之挂钩的保单（双向）
   // 互挂目标的计算（唯一实现）在 lib/insurance-stats.ts 的 linkedPolicyTargets，页面只调不算
   function syncLinked(fromPolicyId: string) {
+    if (!identity || ledgerIdentitySnapshot() !== identity) return;
     const st = useApp.getState();
     const all = st.insurancePolicies || [];
     const members = st.insuranceMembers || [];
@@ -168,10 +194,47 @@ function InsurancePage() {
   const [leader, setLeader] = React.useState(ALL_BUCKETS);
   const [statusFilter, setStatusFilter] = React.useState("");
   const [policyEdit, setPolicyEdit] = React.useState<InsurancePolicy | null>(null);
+  const policySession = React.useRef(0);
+  React.useEffect(() => () => { policySession.current++; }, []);
+  const originalPolicy = React.useRef<InsurancePolicy | null>(null);
+  const openedPair = React.useRef<PolicyPair | undefined>(undefined);
+  const [unlinkConflict, setUnlinkConflict] = React.useState(false);
+  const pendingFiles = React.useRef(new Map<string, File>());
+  const [savingPolicy, setSavingPolicy] = React.useState(false);
+  const savingSession = React.useRef<number | null>(null);
+
+  function openPolicy(value: InsurancePolicy | null) {
+    policySession.current++;
+    originalPolicy.current = value;
+    openedPair.current = value ? pairs.get(value.id) : undefined;
+    setUnlinkConflict(false);
+    pendingFiles.current.clear();
+    savingSession.current = null;
+    setSavingPolicy(false);
+    setPolicyEdit(value ? {
+      ...value, contracts: Array.isArray(value.contracts) ? value.contracts : [],
+      linkedPolicyId: openedPair.current?.partnerId || value.linkedPolicyId || "",
+    } : null);
+  }
+
+  function stageContract(file: File, previousId?: string) {
+    if (!policyEdit || !mayWrite()) return;
+    if (!file.size) { toast.error("文件为空，请选择有内容的文件"); return; }
+    const parts = [policyEdit.policyNo, policyEdit.buyer, datePart(policyEdit.periodStart).replace(/-/g, "")]
+      .map(safeFileBase).filter(Boolean);
+    const named = previousId ? file : renameFile(file, parts.join("-") || "保险合同");
+    const contract = { id: uid(), fileName: named.name };
+    if (previousId) pendingFiles.current.delete(previousId);
+    pendingFiles.current.set(contract.id, named);
+    setPolicyEdit({ ...policyEdit, contracts: previousId
+      ? policyEdit.contracts.map((c) => c.id === previousId ? contract : c)
+      : [...policyEdit.contracts, contract] });
+  }
   const [memberEdit, setMemberEdit] = React.useState<InsuranceMember | null>(null);
   const [replaceState, setReplaceState] = React.useState<{ target: InsuranceMember; name: string; leader: string; startDate: string; remark: string } | null>(null);
 
-  const selected = policies.find((p) => p.id === selectedId) || policies[0] || null;
+  const linkedPolicy = identity && policyBook && policyBook === currentBookOwnerKey() ? policies.find((p) => p.id === policyId) : undefined;
+  const selected = policies.find((p) => p.id === selectedId) || (policyId ? linkedPolicy : policies[0]) || null;
   const selId = selected?.id || "";
 
   const policyMembers = React.useMemo(() => members.filter((m) => m.policyId === selId), [members, selId]);
@@ -209,26 +272,74 @@ function InsurancePage() {
   // 分组表表尾合计 = 分组各行之和（同一个数组算出来的，不会与明细/屏幕对不上）
   const grouped = React.useMemo(() => groupTotals(leaderSummary), [leaderSummary]);
 
-  function savePolicy() {
-    if (!policyEdit) return;
+  async function savePolicy() {
+    const session = policySession.current;
+    if (!policyEdit || savingSession.current === session) return;
     if (!policyEdit.policyNo.trim()) {
       toast.error("保单号必填");
       return;
     }
     const pno = policyEdit.policyNo.trim();
     // 只读账号：服务端 PUT 台账会 403，本机改了也存不下去，不许弹「已保存」
-    if (blockedWrite("insurance.edit", permLabel("insurance.edit"))) return;
-    // 保单号重复拦截：新增或改号撞车都拒绝，避免静默覆盖已有保单
-    const dup = (useApp.getState().insurancePolicies || []).find(
-      (p) => p.policyNo && p.policyNo === pno && p.id !== policyEdit.id,
-    );
+    if (!mayWrite()) return;
+    if (policyEdit.id && !policies.some((p) => p.id === policyEdit.id)) {
+      toast.error("这份保单已移除，请重新核对。");
+      return;
+    }
+    const linkedId = policyEdit.linkedPolicyId || "";
+    const sourceId = policyEdit.id;
+    function checkPair(): boolean {
+      const live = policyPairs(useApp.getState().insurancePolicies || []);
+      const source = live.get(sourceId);
+      if (source?.partnerId !== openedPair.current?.partnerId || source?.conflict !== openedPair.current?.conflict) {
+        toast.error("组合险关系已改变，请重新打开保单核对。");
+        return false;
+      }
+      if (source?.conflict && !unlinkConflict) {
+        toast.error(PAIR_CONFLICT_HINT);
+        return false;
+      }
+      if (linkedId && !canPairPolicies(live, sourceId, linkedId)) {
+        toast.error("该保单已与其他保单组合或已移除，请重新选择未组合的保单。");
+        return false;
+      }
+      return true;
+    }
+    if (!checkPair()) return;
+    const request = captureBookRequest();
+    const contracts = [];
+    savingSession.current = session;
+    setSavingPolicy(true);
+    try {
+      for (const contract of policyEdit.contracts) {
+        const { id, fileName } = contract;
+        const file = pendingFiles.current.get(id);
+        const savedName = file ? await setDoc(id, "insurance", file, { request }) : fileName;
+        if (ledgerIdentitySnapshot() !== identity || policySession.current !== session) return;
+        contracts.push({ ...contract, fileName: savedName });
+      }
+    } catch (err) {
+      if (policySession.current === session) toast.error(err instanceof Error ? err.message : "合同上传失败，请重试。");
+      return;
+    } finally {
+      if (policySession.current === session) {
+        savingSession.current = null;
+        setSavingPolicy(false);
+      }
+    }
+    if (!mayWrite() || !checkPair()) return;
+    const current = useApp.getState().insurancePolicies || [];
+    if (policyEdit.id && JSON.stringify(current.find((p) => p.id === policyEdit.id)) !== JSON.stringify(originalPolicy.current)) {
+      toast.error("保单已变动，请重新打开保单核对后再保存。");
+      return;
+    }
+    const dup = current.find((p) => p.policyNo === pno && p.id !== policyEdit.id);
     if (dup) {
-      toast.error(`保单号「${pno}」已经用在另一张保单上（${dup.company || dup.name || "未命名"}）。要用它请直接改那张保单，或换一个号。`);
+      toast.error(`保单号「${pno}」已经用在另一张保单上（${dup.company || dup.name || "未命名"}）。`);
       return;
     }
     const id = policyEdit.id || uid();
-    const linkedId = policyEdit.linkedPolicyId || "";
-    upsertPolicy({ ...policyEdit, id, policyNo: pno, linkedPolicyId: linkedId });
+    upsertPolicy({ ...policyEdit, contracts, id, policyNo: pno, linkedPolicyId: linkedId });
     // 组合险互相挂：只在一个保单上选一次，另一个保单自动反向挂上
     const st = useApp.getState();
     const all = st.insurancePolicies || [];
@@ -244,26 +355,30 @@ function InsurancePage() {
       }
     }
     setSelectedId(id);
-    setPolicyEdit(null);
+    openPolicy(null);
     toast.success(linkedId ? "已保存保单，两张保单已互相挂钩为组合险" : "已保存保单");
   }
 
   function saveMember() {
     if (!memberEdit) return;
-    if (blockedWrite("insurance.edit", permLabel("insurance.edit"))) return;
+    if (!mayWrite()) return;
     if (!memberEdit.name.trim()) {
       toast.error("姓名必填");
       return;
     }
-    upsertMember({ ...memberEdit, id: memberEdit.id || uid(), policyId: selId });
-    syncLinked(selId);
+    if (memberEdit.policyId !== selId || (memberEdit.id && !policyMembers.some((m) => m.id === memberEdit.id))) {
+      toast.error("原保单或被保人已变更，请重新打开核对。");
+      return;
+    }
+    upsertMember({ ...memberEdit, id: memberEdit.id || uid() });
+    syncLinked(memberEdit.policyId);
     setMemberEdit(null);
     toast.success("已保存人员");
   }
 
   function confirmReplace() {
     if (!replaceState) return;
-    if (blockedWrite("insurance.edit", permLabel("insurance.edit"))) return;
+    if (!mayWrite()) return;
     if (!replaceState.name.trim()) {
       toast.error("新姓名必填");
       return;
@@ -273,6 +388,12 @@ function InsurancePage() {
       return;
     }
     const { target } = replaceState;
+    const source = policyMembers.find((m) => m.id === target.id);
+    if (!source || source.policyId !== target.policyId || source.name !== target.name ||
+      source.startDate !== target.startDate || source.endDate !== target.endDate) {
+      toast.error("原保单或被替换人的记录已变更，请重新打开核对。");
+      return;
+    }
     const startDay = datePart(replaceState.startDate);
     const policy = policies.find((p) => p.id === target.policyId);
     const newEnd = prevDayEnd(replaceState.startDate);
@@ -283,7 +404,7 @@ function InsurancePage() {
       toast.warning(`「${target.name}」已于 ${datePart(origEnd)} 结束保险，本次替换不会延长其保险段；新人员从 ${startDay} 起算。`);
     }
     // 被替换人：结束 = 前一天 23:59（不晚于原结束时间）
-    upsertMember({ ...target, endDate });
+    upsertMember({ ...source, endDate });
     // 替换人：开始 = 当天 00:00，结束 = 保险到期时间
     upsertMember({
       id: uid(),
@@ -300,14 +421,14 @@ function InsurancePage() {
   }
 
   function delPolicy(p: InsurancePolicy) {
-    if (blockedWrite("insurance.edit", permLabel("insurance.edit"))) return;
+    if (!mayWrite()) return;
     if (!confirm(`删除保单「${p.policyNo}」？\n\n会同时删除该保单下的所有保险人员。`)) return;
     removePolicies([p.id]);
     toast.success("已删除保单");
   }
 
   function delMember(m: InsuranceMember) {
-    if (blockedWrite("insurance.edit", permLabel("insurance.edit"))) return;
+    if (!mayWrite()) return;
     if (!confirm(`删除被保人「${m.name}」？`)) return;
     removeMembers([m.id]);
     syncLinked(m.policyId);
@@ -316,7 +437,7 @@ function InsurancePage() {
 
   return (
     <Need perm="insurance.view">
-      <div className="no-print space-y-5">
+      <div className="no-print space-y-5" inert={identity === null}>
         <header className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-semibold">团体保险</h1>
@@ -333,12 +454,15 @@ function InsurancePage() {
               <h2 className="font-semibold">保单</h2>
               <p className="mt-1 text-sm text-muted">点一张保单查看它的被保人。一个保单一个保险期，天数 = 结束 − 开始 + 1。</p>
             </div>
-            <Can perm="insurance.edit">
-              <Button size="sm" type="button" onClick={() => setPolicyEdit(emptyPolicy())}>
+            {canEdit ? (
+              <Button size="sm" type="button" onClick={() => openPolicy(emptyPolicy())}>
                 ＋ 新增保单
               </Button>
-            </Can>
+            ) : null}
           </div>
+          {identity && policyId && !selectedId && !linkedPolicy ? (
+            <p className="mt-3 text-sm text-warn" role="status">此保单已移除或属于其他台账。请核对当前台账，或从下方重新选择保单。</p>
+          ) : null}
           <div className="mt-4 grid gap-4 md:grid-cols-2">
             {policies.map((p) => {
               const pm = members.filter((m) => m.policyId === p.id);
@@ -371,22 +495,22 @@ function InsurancePage() {
                     <div>
                       在保 <b className="tabular-nums text-ink">{active}</b> 人 · 已结束 <b className="tabular-nums text-ink">{ended}</b> 人 · 累计人天 <b className="tabular-nums text-ink">{pm.reduce((s, m) => s + memberDays(m, { start: p.periodStart, end: p.periodEnd }), 0) || 0}</b>
                     </div>
-                    {p.linkedPolicyId ? (
+                    {pairs.get(p.id)?.conflict ? <div className="text-xs text-warn">组合险关系冲突</div> : pairs.get(p.id)?.partnerId ? (
                       <div className="text-xs text-subtle">
-                        ↔ 组合险：{policies.find((x) => x.id === p.linkedPolicyId)?.policyNo || "已解除"}
+                        ↔ 组合险：{policies.find((x) => x.id === pairs.get(p.id)?.partnerId)?.policyNo}
                       </div>
                     ) : null}
                   </div>
-                  <Can perm="insurance.edit">
+                  {canEdit ? (
                     <div className="mt-4 flex gap-2" onClick={(e) => e.stopPropagation()}>
-                      <Button size="sm" variant="outline" className="flex-1" type="button" onClick={() => setPolicyEdit(p)}>
+                      <Button size="sm" variant="outline" className="flex-1" type="button" onClick={() => openPolicy(p)}>
                         编辑
                       </Button>
                       <Button size="sm" variant="ghost" className="flex-1" type="button" onClick={() => delPolicy(p)}>
                         删除
                       </Button>
                     </div>
-                  </Can>
+                  ) : null}
                 </div>
               );
             })}
@@ -439,14 +563,17 @@ function InsurancePage() {
                 <Button size="sm" variant="outline" type="button" onClick={() => window.print()}>
                   打印清单
                 </Button>
-                <Can perm="insurance.edit">
+                {canEdit ? <>
                   <Button size="sm" variant="outline" type="button" onClick={() => setMemberEdit(emptyMember(selId))}>
                     新增人员
                   </Button>
                   <TplLink href="/api/file/insurance-member-template" filename="保险人员导入模板.xlsx" />
-                  <InsuranceMemberImport policyId={selId} onImported={() => syncLinked(selId)} />
-                </Can>
+                  <InsuranceMemberImport key={selId} policyId={selId}
+                    beforeApply={() => !policyPairs(useApp.getState().insurancePolicies).get(selId)?.conflict || confirm(`${PAIR_CONFLICT_HINT}\n\n继续导入当前保单？`)}
+                    onImported={() => syncLinked(selId)} />
+                </> : null}
               </div>
+              {pairs.get(selId)?.conflict ? <p role="status" className="mt-3 text-sm text-warn">{PAIR_CONFLICT_HINT}</p> : null}
               <h3 className="mt-4 font-semibold">参保人员（保单号：{selected.policyNo}）</h3>
               <WideTable id="insurance-members" pager={memberPager as any}>
                 <table className="wide-table text-sm">
@@ -460,9 +587,9 @@ function InsurancePage() {
                       <th className="p-3">使用天数</th>
                       <th className="p-3">保费(元)</th>
                       <th className="p-3">备注</th>
-                      <Can perm="insurance.edit">
+                      {canEdit ? (
                         <th className="p-3">操作</th>
-                      </Can>
+                      ) : null}
                     </tr>
                   </thead>
                   <tbody>
@@ -485,7 +612,7 @@ function InsurancePage() {
                         <td className="p-3 tabular-nums">{md(m) || ""}</td>
                         <td className="p-3 tabular-nums">{money(settleOf(m))}</td>
                         <td className="p-3 text-muted">{m.remark}</td>
-                        <Can perm="insurance.edit">
+                        {canEdit ? (
                           <td className="whitespace-nowrap p-3">
                             <Button size="sm" variant="outline" type="button" onClick={() => setMemberEdit(m)}>
                               编辑
@@ -502,7 +629,7 @@ function InsurancePage() {
                               删除
                             </Button>
                           </td>
-                        </Can>
+                        ) : null}
                       </tr>
                     ))}
                     {!shownMembers.length ? (
@@ -517,13 +644,13 @@ function InsurancePage() {
               </WideTable>
             </>
           ) : (
-            <p className="mt-3 text-sm text-muted">先新增保单，再往保单里加被保人。</p>
+            <p className="mt-3 text-sm text-muted">{policies.length ? "请选择要查看的保单。" : "先新增保单，再往保单里加被保人。"}</p>
           )}
         </section>
 
         {policyEdit ? (
-          <Modal title={policyEdit.id ? "编辑保单" : "新增保单"} onClose={() => setPolicyEdit(null)}>
-            <div className="space-y-3">
+          <Modal title={policyEdit.id ? "编辑保单" : "新增保单"} onClose={() => openPolicy(null)} dirty={policyEdit.contracts.length !== (originalPolicy.current?.contracts?.length || 0)}>
+            <fieldset className="space-y-3" disabled={savingPolicy}>
               <Field label="保单号" required>
                 <Input value={policyEdit.policyNo} onChange={(e) => setPolicyEdit({ ...policyEdit, policyNo: e.target.value })} />
               </Field>
@@ -539,12 +666,16 @@ function InsurancePage() {
               <Field label="组合险保单（选一次即互相挂钩，换人一起换）">
                 <select
                   className="field-select w-full"
-                  value={policyEdit.linkedPolicyId}
-                  onChange={(e) => setPolicyEdit({ ...policyEdit, linkedPolicyId: e.target.value })}
+                  value={openedPair.current?.conflict && !unlinkConflict ? "__conflict__" : policyEdit.linkedPolicyId}
+                  onChange={(e) => {
+                    setUnlinkConflict(openedPair.current?.conflict === true && !e.target.value);
+                    setPolicyEdit({ ...policyEdit, linkedPolicyId: e.target.value });
+                  }}
                 >
+                  {openedPair.current?.conflict && !unlinkConflict ? <option value="__conflict__" disabled>关系冲突，请先解除组合</option> : null}
                   <option value="">不组合（单独保单）</option>
                   {policies
-                    .filter((p) => p.id !== policyEdit.id)
+                    .filter((p) => canPairPolicies(pairs, policyEdit.id, p.id))
                     .map((p) => (
                       <option key={p.id} value={p.id}>
                         {p.policyNo}{p.name ? ` · ${p.name}` : ""}
@@ -578,51 +709,30 @@ function InsurancePage() {
               <Field label="保险合同（可多份）">
                 <div className="space-y-2">
                   {policyEdit.contracts.map((c) => (
-                    <DocActions
-                      key={c.id}
-                      id={c.id}
-                      kind="insurance"
-                      fileName={c.fileName}
-                      onDeleted={() =>
-                        setPolicyEdit({ ...policyEdit, contracts: policyEdit.contracts.filter((x) => x.id !== c.id) })
-                      }
-                      onReplaced={(saved) =>
-                        setPolicyEdit({
-                          ...policyEdit,
-                          contracts: policyEdit.contracts.map((x) => (x.id === c.id ? { ...x, fileName: saved } : x)),
-                        })
-                      }
-                    />
+                    <div key={c.id} className="flex flex-wrap items-center gap-2">
+                      <span className="w-full break-all text-xs">{c.fileName}{pendingFiles.current.has(c.id) ? "（待保存）" : ""}</span>
+                      {pendingFiles.current.has(c.id) ? null : <DocActions id={c.id} kind="insurance" fileName={c.fileName} readOnly />}
+                      <label className="btn cursor-pointer text-xs">替换
+                        <input type="file" className="sr-only" accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.webp,.xlsx,.xls" onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = "";
+                          if (file) stageContract(file, c.id);
+                        }} />
+                      </label>
+                      <Button type="button" size="sm" variant="ghost" onClick={() => {
+                        if (!mayWrite()) return;
+                        pendingFiles.current.delete(c.id);
+                        setPolicyEdit({ ...policyEdit, contracts: policyEdit.contracts.filter((x) => x.id !== c.id) });
+                      }}>解除关联</Button>
+                    </div>
                   ))}
                   <label className="btn inline-flex cursor-pointer items-center rounded-sm border border-line bg-surface text-xs hover:bg-accent-soft">
                     上传合同
-                    <input
-                      type="file"
-                      accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.webp"
-                      className="hidden"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        e.target.value = "";
-                        if (!f) return;
-                        const parts = [policyEdit.policyNo, policyEdit.buyer, datePart(policyEdit.periodStart).replace(/-/g, "")]
-                          .map((s) => safeFileBase(s))
-                          .filter(Boolean);
-                        const base = parts.join("-") || "保险合同";
-                        const named = renameFile(f, base);
-                        const id = uid();
-                        // A11（专家评审）：保险合同上传原来没有 catch —— 服务端 413
-                        // 「文件太大，最大 50MB」/ 403 权限不足时界面毫无反应，用户以为传上去了
-                        let saved = "";
-                        try {
-                          saved = (await setDoc(id, "insurance", named)) || named.name;
-                        } catch (err) {
-                          toast.error(err instanceof Error ? err.message : "上传失败，请检查网络后重试");
-                          return;
-                        }
-                        setPolicyEdit({ ...policyEdit, contracts: [...policyEdit.contracts, { id, fileName: saved }] });
-                        toast.success(`已上传 ${saved}`);
-                      }}
-                    />
+                    <input type="file" accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.webp" className="sr-only" onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = "";
+                      if (file) stageContract(file);
+                    }} />
                   </label>
                 </div>
               </Field>
@@ -632,10 +742,10 @@ function InsurancePage() {
               <div className="flex justify-end gap-2 pt-1">
                 <ModalCancelButton />
                 <Button type="button" onClick={savePolicy}>
-                  保存
+                  {savingPolicy ? "保存中…" : "保存"}
                 </Button>
               </div>
-            </div>
+            </fieldset>
           </Modal>
         ) : null}
 
@@ -721,7 +831,7 @@ function InsurancePage() {
         ) : null}
       </div>
 
-      {selected ? (
+      {identity !== null && selected ? (
         <div className="print-only text-black">
           <article className="p-2">
             <header className="border-b-2 border-black pb-2 text-center">
@@ -821,5 +931,9 @@ function InsurancePage() {
 }
 
 export const Route = createFileRoute("/insurance")({
+  validateSearch: (search: Record<string, unknown>): { policyId?: string; policyBook?: string } => {
+    if (typeof search.policyId !== "string" || !search.policyId.trim()) return {};
+    return { policyId: search.policyId, policyBook: typeof search.policyBook === "string" ? search.policyBook : undefined };
+  },
   component: InsurancePage,
 });

@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { bindBookRequest, bookResourceHref, setBookChanging } from "../src/lib/book-request";
 import { setNasEnabled } from "../src/lib/nas-flag";
 import { getPhoto, listPhotoFlags } from "../src/lib/photos";
 
@@ -36,4 +37,45 @@ test("服务器正常返回的照片地址和标记保持可用", async (t) => {
   const flags = { 张三: { id: true, idBack: false, bank: false, ic: false } };
   fetchMock.mock.mockImplementation(async () => Response.json({ flags }));
   assert.deepEqual(await listPhotoFlags(["张三"]), flags);
+});
+
+test("照片来源台账切换后，复制和下载都停止，不把错误页当成图片", async (t) => {
+  bindBookRequest("u", "a");
+  t.after(() => bindBookRequest("", ""));
+  const { downloadPhoto, copyPhoto } = await import("../src/lib/photos");
+  t.mock.method(globalThis, "fetch", async () => Response.json({ contextChanged: true }, { status: 412 }));
+  await assert.rejects(() => downloadPhoto("测试", "ic", "/api/photo-file?sample"), /台账已切换/);
+  await assert.rejects(() => copyPhoto("/api/photo-file?sample"), /台账已切换/);
+});
+
+test("服务器身份未绑定或正在切换时没有下载链接，本地模式使用普通链接", (t) => {
+  t.after(() => { setBookChanging(false); bindBookRequest("", ""); setNasEnabled(false); });
+  setNasEnabled(true);
+  bindBookRequest("", "");
+  assert.equal(bookResourceHref("/api/file/export"), undefined);
+  bindBookRequest("u1", "a");
+  assert.equal(bookResourceHref("/api/file/export"), "/api/file/export?expectedBook=a&expectedUser=u1");
+  setBookChanging(true);
+  assert.equal(bookResourceHref("/api/file/export"), undefined);
+  setBookChanging(false);
+  bindBookRequest("", "");
+  setNasEnabled(false);
+  assert.equal(bookResourceHref("/api/file/export"), "/api/file/export");
+});
+
+test("等待照片响应期间切册，即使又切回原册，迟到的文件也不会开始下载", async (t) => {
+  const { downloadPhoto } = await import("../src/lib/photos");
+  setNasEnabled(true);
+  bindBookRequest("u1", "a");
+  t.after(() => { bindBookRequest("", ""); setNasEnabled(false); });
+  let resolve!: (response: Response) => void;
+  const promise = new Promise<Response>((done) => { resolve = done; });
+  t.mock.method(globalThis, "fetch", () => promise);
+  const download = downloadPhoto("测试", "ic", bookResourceHref("/api/photo-file")!);
+  setBookChanging(true);
+  bindBookRequest("u1", "b");
+  bindBookRequest("u1", "a");
+  setBookChanging(false);
+  resolve(new Response(new Blob(["synthetic"], { type: "image/png" })));
+  await assert.rejects(download, /台账已切换/);
 });

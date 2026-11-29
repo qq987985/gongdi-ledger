@@ -11,6 +11,7 @@ import {
 } from "../contracts";
 import {
   isDerivedSheet,
+  isInsuranceSheet,
   isTotalRow,
   noteSheet,
   numOr,
@@ -67,7 +68,7 @@ export function parseContractWorkbook(buf: ArrayBuffer | Uint8Array): {
   const keyOf = contractKey;
   const isEntrySheet = (n: string) => /报量|开票|收款/.test(n) && !n.includes("合同");
   // 导出文件里的派生表：资金对照是公式结果、影像资料只是文件名清单，都按数据表解析会重复生成合同/明细
-  const sheets = wb.SheetNames.filter((n) => !n.includes("填写说明") && !isDerivedSheet(n));
+  const sheets = wb.SheetNames.filter((n) => !n.includes("填写说明") && !isDerivedSheet(n) && !isInsuranceSheet(n));
   const lookup = (project: string, year: number, code: string) =>
     [...byKey.values()].find((x) => x.name === project && (!year || x.year === year) && (!code || x.code === code)) ||
     contracts.find((x) => x.name === project);

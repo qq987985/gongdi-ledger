@@ -4,6 +4,7 @@ import { expenseReceiptDate } from "../expense-payout";
 import {
   cellStr,
   isTotalRow,
+  isInsuranceSheet,
   normalizeDate,
   noteSheet,
   numCell,
@@ -121,7 +122,9 @@ export function parseExpenseWorksheet(sheet: XLSX.WorkSheet | undefined, fallbac
 
 export function parseExpenseSheet(buf: ArrayBuffer | Uint8Array, fallbackYear?: number): Expense[] {
   const wb = readWb(buf);
-  const preferred = wb.SheetNames.find((n) => n.includes("报销")) || wb.SheetNames[0];
+  const sheets = wb.SheetNames.filter((n) => !isInsuranceSheet(n) && !n.includes("说明"));
+  const preferred = sheets.find((n) => n.includes("报销")) || sheets[0];
+  if (!preferred) return [];
   return parseExpenseWorksheet(wb.Sheets[preferred], fallbackYear);
 }
 export function expenseTemplateWb(): XLSX.WorkBook {

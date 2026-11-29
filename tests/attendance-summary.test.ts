@@ -198,7 +198,7 @@ test("班组面板的分组要覆盖所有人（含「未分班组」）", () =>
   assert.equal(rows.reduce((s, r) => s + r.count, 0), PEOPLE.length, "面板人数之和 == 在册人员 KPI");
 });
 
-test("Excel 整本导出：月表与汇总/工天加班表的人口径一致，汇总「已发放金额」含代发", () => {
+test("Excel 整本导出：工资汇总含代发与仅有发放人员，工天加班仅列有考勤的人", () => {
   const wb = buildFullWorkbook({ year: 2026, people: PEOPLE, attendance: ATTENDANCE, payments: PAYMENTS });
   const rows = (name: string) => XLSX.utils.sheet_to_json<string[]>(wb.Sheets[name], { header: 1, blankrows: false });
   const month = rows("3月考勤");
@@ -208,10 +208,34 @@ test("Excel 整本导出：月表与汇总/工天加班表的人口径一致，�
   const sum = rows("汇总");
   const sumNames = sum.slice(2).map((r) => r[1]);
   assert.equal(sumNames.includes("李四"), true, "汇总表里也要有李四（以前月表有、汇总没有）");
-  assert.equal(sumNames.includes("已删的人"), false, "不在人员表的人不进汇总（Excel 是原样导出，与本页年度表口径不同）");
+  assert.deepEqual(sum.find((r) => r[1] === "已删的人")?.slice(16), [250, -250, NO_ATTENDANCE_REMARK], "历史已发在工资表单列");
+  assert.deepEqual(sum.find((r) => r[1] === "赵六")?.slice(16), [600, -600, NO_ATTENDANCE_REMARK], "无考勤、仅有发放者保留实际到账");
   // 汇总表的「已发放金额」列（序号/姓名/班组 + 12 个月 + 全年合计 之后）与年度表同口径：按实际收款人、含代发
   const zhang = sum.find((r) => r[1] === "张三");
   assert.equal(Number(zhang?.[16]), 1500, "张三 已发放金额 = 1000 + 代发 500（1.8.5 时是 1000）");
   const workNames = rows("工天加班").slice(2).map((r) => r[1]);
-  assert.deepEqual(workNames.slice().sort(), sumNames.slice().sort(), "工天加班与汇总的人列完全一致");
+  assert.deepEqual(workNames, ["张三", "李四", "王五", "钱七"], "工天加班含纯备注，不含仅有发放补行");
+});
+
+test("年度同名数据按姓名一组合计已发和工时，未核对应发不计入已知差额", () => {
+  const people = [...PEOPLE, person({ id: "other", name: " 张三 ", team: "另组", dailyWage: 999 })];
+  const s = summarizeYear({ people, attendance: ATTENDANCE, payments: PAYMENTS, year: 2026, fallbackYear: 2026 });
+  const group = s.rows.filter((r) => r.person.name === "张三");
+  assert.equal(group.length, 1);
+  const [r] = group;
+  assert.equal(r.ambiguous, true);
+  assert.equal(r.person.team, "");
+  assert.deepEqual([r.months[2].days, r.yearDays, r.yearPayAmt, r.paid, r.unpaid], [20, 20, 0, 1500, 0]);
+  assert.equal(r.remark, "同名待核对");
+  assert.equal(s.ambiguousCount, 1);
+  assert.equal(s.rowsPaidSum, s.paid);
+  assert.equal(s.unpaid, s.should - (s.paid - 1500));
+
+  const noAtt = summarizeYear({ people, attendance: [], payments: PAYMENTS, year: 2026, fallbackYear: 2026 });
+  const orphan = noAtt.rows.find((row) => row.person.name === "张三")!;
+  assert.equal(orphan.ambiguous, true);
+  assert.equal(orphan.noAttendance, true);
+  assert.equal(orphan.person.team, "");
+  assert.equal(orphan.paid, 1500);
+  assert.equal(orphan.unpaid, 0);
 });

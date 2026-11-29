@@ -137,8 +137,16 @@ export function buildQueryResults(args: {
   attendance: AttendanceRow[];
   payments: Payment[];
   range: QueryRange;
+  /** 仅计算正在核对的人或班组。工资条跨人选择时省略，重名始终按全册识别。 */
+  target?: { name: string } | { team: string };
 }): QueryPersonResult[] {
-  const { people, attendance, payments, range } = args;
+  const { people, attendance, payments, range, target } = args;
+  const selectedName = target && "name" in target ? nameKey(target.name) : "";
+  const selected = !target ? people : "team" in target
+    ? people.filter((person) => inBucket(person.team, target.team))
+    : people.filter((person) => selectedName && nameKey(person.name) === selectedName);
+  if (!selected.length) return [];
+  const selectedNames = target ? new Set(selected.map((person) => nameKey(person.name))) : null;
   const counts = new Map<string, number>();
   for (const person of people) counts.set(nameKey(person.name), (counts.get(nameKey(person.name)) || 0) + 1);
   const monthKeys = new Set(range.span.map(({ year, month }) => ymKey(year, month)));
@@ -146,11 +154,13 @@ export function buildQueryResults(args: {
   for (const row of attendance) {
     if (!monthKeys.has(ymKey(row.year, row.month))) continue;
     const key = nameKey(row.name);
+    if (selectedNames && !selectedNames.has(key)) continue;
     const mine = attendanceByName.get(key) || [];
     mine.push(row);
     attendanceByName.set(key, mine);
   }
   const datedPayments = payments.flatMap((row) => {
+    if (selectedNames && !selectedNames.has(ownerKey(row)) && !selectedNames.has(receiverOf(row))) return [];
     const date = parseDateYmd(row.date);
     if (!isPaid(row) || !date || date < range.startDate || date > range.endDate) return [];
     return [{ ...row, date }];
@@ -163,7 +173,7 @@ export function buildQueryResults(args: {
       paymentsByName.set(key, mine);
     }
   }
-  return people.map((person) => {
+  return selected.map((person) => {
     const key = nameKey(person.name);
     const ambiguous = !key || (counts.get(key) || 0) > 1;
     const source = key ? attendanceByName.get(key) || [] : [];

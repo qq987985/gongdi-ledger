@@ -83,6 +83,7 @@ export function monthTeamTables(rows: readonly MonthWorkRow[], selectedTeam = AL
 
 /** 分月表的一行：只搬年度汇总 `MonthCell` 里屏幕上可见的三项（天数、加班时数、应发） */
 export interface MonthSheetTableRow {
+  ambiguous?: boolean;
   name: string;
   team: string;
   days: number;
@@ -114,8 +115,9 @@ export function monthPrintTables(rows: readonly YearPersonRow[], months = 12): M
     for (const r of rows) {
       const cell = r.months[month - 1];
       if (!cell) continue;
-      if (!cell.days && !cell.otHours && !cell.pay) continue;
+      if (!cell.days && !cell.otHours && !cell.pay && !cell.ambiguousRecord) continue;
       list.push({
+        ...(r.ambiguous ? { ambiguous: true } : {}),
         name: r.person.name,
         team: r.person.team || "",
         days: cell.days,

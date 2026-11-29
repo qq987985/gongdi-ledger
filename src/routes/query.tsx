@@ -190,12 +190,20 @@ function PayslipSheets({
 }
 
 function QueryPage() {
+  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
+  const lastIdentity = React.useRef(identity);
+  if (identity !== null) lastIdentity.current = identity;
+  // 同册刷新期间保留输入。确认切到另一册后，姓名、日期和已选工资条必须一并清空。
+  return <QueryForm key={lastIdentity.current || "pending"} identity={identity} />;
+}
+
+function QueryForm({ identity }: { identity: string | null }) {
   const store = useApp();
   const { year, people, attendance, attendanceDocs, payments, patchAttendanceDoc, removeAttendanceDocs } = store;
   const years = derivedYears(store);
   const canEditPhotos = useCanSave("photos.edit");
   const canEditDocs = useCanSave("attendance.edit");
-  const canPrint = useCan("query.print");
+  const canPrint = useCan("query.print") && identity !== null;
   const [scope, setScope] = React.useState<"person" | "team">("person");
   const [content, setContent] = React.useState<QueryContent>("attendance");
   const [team, setTeam] = React.useState("");
@@ -205,25 +213,27 @@ function QueryPage() {
   const [printMode, setPrintMode] = React.useState<"wage" | "both" | "pays">("both");
   const [showPicker, setShowPicker] = React.useState(false);
   const [printKind, setPrintKind] = React.useState<"query" | "slips">("query");
-  const [printRequest, setPrintRequest] = React.useState(0);
-  React.useEffect(() => { if (printRequest) window.print(); }, [printRequest]);
-  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
-  const lastIdentity = React.useRef(identity);
-  if (identity !== null) lastIdentity.current = identity;
-  const identityKey = lastIdentity.current || "pending";
-  const [manualDates, setManualDates] = React.useState<{ from: QueryMonthRef; to: QueryMonthRef; identity: string } | null>(null);
-  const teams = groupBuckets(people.map((person) => person.team), "未分班组");
+  const [printRequest, setPrintRequest] = React.useState<{ identity: string } | null>(null);
+  React.useEffect(() => {
+    if (printRequest && printRequest.identity === ledgerIdentitySnapshot()) window.print();
+  }, [printRequest]);
+  function requestPrint(kind: "query" | "slips") {
+    if (!identity || ledgerIdentitySnapshot() !== identity) return;
+    setPrintKind(kind);
+    setPrintRequest({ identity });
+  }
+  const [manual, setManualDates] = React.useState<{ from: QueryMonthRef; to: QueryMonthRef } | null>(null);
+  const teams = React.useMemo(() => groupBuckets(people.map((person) => person.team), "未分班组"), [people]);
   const activeTeam = teams.some((bucket) => bucket.value === team) ? team : teams[0]?.value ?? "";
   const teamLabel = teams.find((bucket) => bucket.value === activeTeam)?.label || "未分班组";
   const available = React.useMemo(() => queryAvailableDates({ people, attendance, payments, scope, content, name, personId: selectedId, team: activeTeam }), [people, attendance, payments, scope, content, name, selectedId, activeTeam]);
-  const manual = manualDates?.identity === identityKey ? manualDates : null;
   const selectedDates = manual || available || { from: { year, month: 1 }, to: { year, month: 12 } };
   const { year: fromY, month: fromM } = selectedDates.from;
   const { year: toY, month: toM } = selectedDates.to;
   const availableYears = available ? Array.from({ length: available.to.year - available.from.year + 1 }, (_, index) => available.from.year + index) : [];
   const yearOpts = [...new Set([...years, year, ...availableYears])].sort((a, b) => a - b);
   function changeDate(side: "from" | "to", field: "year" | "month", value: number) {
-    setManualDates({ ...selectedDates, [side]: { ...selectedDates[side], [field]: value }, identity: identityKey });
+    setManualDates({ ...selectedDates, [side]: { ...selectedDates[side], [field]: value } });
   }
   const range = React.useMemo(() => queryMonthRange(
     { year: fromY, month: fromM }, { year: toY, month: toM },
@@ -231,14 +241,16 @@ function QueryPage() {
   const { span, startDate, endDate, swapped } = range;
   const rangeLabelText = rangeLabel(fromY, fromM, toY, toM);
   const paymentRangeLabel = `${startDate} 至 ${endDate}`;
-  const results = React.useMemo(() => buildQueryResults({ people, attendance, payments, range }), [people, attendance, payments, range]);
+  const needsPrintRoster = content === "wage" && canPrint && (showPicker || printIds.length > 0);
+  const target = React.useMemo(() => scope === "team" ? { team: activeTeam } : needsPrintRoster ? undefined : { name }, [scope, activeTeam, needsPrintRoster, name]);
+  const results = React.useMemo(() => buildQueryResults({ people, attendance, payments, range, target }), [people, attendance, payments, range, target]);
   const matches = results.filter((row) => nameKey(row.person.name) === nameKey(name));
   const result = (selectedId ? matches.find((row) => row.person.id === selectedId) : undefined) || (matches.length === 1 ? matches[0] : undefined);
   const p = result?.person;
   const pays = result?.pays || [];
-  const teamSummary = React.useMemo(() => queryTeamResults(results, activeTeam, range.span, content), [results, activeTeam, range.span, content]);
+  const teamSummary = React.useMemo(() => queryTeamResults(scope === "team" ? results : [], activeTeam, range.span, content), [scope, results, activeTeam, range.span, content]);
   const printablePeople = scope === "team" ? teamSummary.members : results.filter((row) => row.recordMonths.length || row.pays.length);
-  const printableSelection = queryPrintResults(results, printIds, scope === "team" ? activeTeam : undefined).filter((row) => row.recordMonths.length || row.pays.length);
+  const printableSelection = React.useMemo(() => queryPrintResults(results, printIds, scope === "team" ? activeTeam : undefined).filter((row) => row.recordMonths.length || row.pays.length), [results, printIds, scope, activeTeam]);
   const slips = React.useMemo(() => buildQuerySlips(printableSelection), [printableSelection]);
   const effectiveSlips = slips.filter((slip) => printMode === "pays" ? slip.pays.length > 0 : printMode === "wage" ? slip.months.length > 0 : true);
   const selectedCount = printableSelection.length;
@@ -303,7 +315,7 @@ function QueryPage() {
             <p className="w-full text-xs text-muted">考勤：{rangeLabelText}，按整月统计，共 {span.length} 个月{swapped ? "（起止已自动对调）" : ""}。{content === "wage" ? `发放：${paymentRangeLabel}，含起止当日。` : ""}</p>
           </div>
           {canPrint ? <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" type="button" disabled={scope === "team" ? !teamSummary.members.length : !result || result.ambiguous || !(result.recordMonths.length || content === "wage" && result.pays.length)} onClick={() => { setPrintKind("query"); setPrintRequest((value) => value + 1); }}>打印查询结果</Button>
+            <Button variant="outline" type="button" disabled={scope === "team" ? !teamSummary.members.length : !result || result.ambiguous || !(result.recordMonths.length || content === "wage" && result.pays.length)} onClick={() => requestPrint("query")}>打印查询结果</Button>
             <span className="text-xs text-muted">仅打印当前{scope === "team" ? `班组「${teamLabel}」` : "个人"}的{content === "wage" ? "工资" : "考勤"}核对清单。</span>
           </div> : null}
           {content === "wage" && canPrint ? (
@@ -316,8 +328,7 @@ function QueryPage() {
                   <Button size="sm" type="button" onClick={() => {
                     if (!selectedCount) { toast.error("先勾选要打印的人"); return; }
                     if (!effectiveSlips.length) { toast.error(printMode === "pays" ? "所选人在该区间没有打款记录" : "所选人在该区间没有出勤或打款，没有工资条"); return; }
-                    setPrintKind("slips");
-                    setPrintRequest((value) => value + 1);
+                    requestPrint("slips");
                   }}>打印工资条 {effectiveSlips.length} 张</Button>
                 </div>
               </div>

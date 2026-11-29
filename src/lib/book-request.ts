@@ -1,17 +1,47 @@
-interface BookIdentity { userId: string; bookId: string }
+import { nasEnabled } from "./nas-flag";
+import { bookResourceUrl, type BookIdentity } from "./book-resource";
 
 let identity: BookIdentity | null = null;
 let changingBook = false;
+let resourceGeneration = 0;
 let hydratedOwner: string | undefined;
 export const LEDGER_CACHE_OWNER = "gongdi-ledger-v5-owner";
 
 export const BOOK_CHANGED_MSG = "账号或台账已在其他页面切换，当前改动仍在本页。请先核对当前台账。";
 
 export function bindBookRequest(userId: string, bookId: string): void {
+  if (identity?.userId !== (userId || undefined) || identity?.bookId !== (bookId || undefined)) resourceGeneration++;
   identity = userId && bookId ? { userId, bookId } : null;
 }
 
-export function setBookChanging(value: boolean): void { changingBook = value; }
+/** 页面里的记录链接使用与请求相同的来源身份，避免跨册打开同编号记录。 */
+export function currentBookOwnerKey(): string | undefined {
+  if (changingBook) return undefined;
+  if (!nasEnabled()) return "local";
+  return identity ? `${identity.userId}::${identity.bookId}` : undefined;
+}
+
+export function bookResourceHref(path: string): string | undefined {
+  if (changingBook || (nasEnabled() && !identity)) return undefined;
+  return bookResourceUrl(path, identity);
+}
+
+/** 在读取文件、转换图片、保存到本机的间隙再次校验。切走再切回也作废。 */
+export function captureResourceRead(): () => void {
+  const generation = resourceGeneration;
+  const nas = nasEnabled();
+  const check = () => {
+    if (changingBook || resourceGeneration !== generation || nasEnabled() !== nas || (nas && !identity))
+      throw new Error("账号或台账已切换，请从当前台账重新打开文件。");
+  };
+  check();
+  return check;
+}
+
+export function setBookChanging(value: boolean): void {
+  if (value && !changingBook) resourceGeneration++;
+  changingBook = value;
+}
 export function bookChanging(): boolean { return changingBook; }
 
 export function cachedBookOwner(): string {

@@ -194,6 +194,43 @@ test("B17 集成：改合同金额 / 报销金额 → 前后值", async () => {
   );
 });
 
+test("保存购买凭证一次写入选中行，普通编辑保留历史收款字段，重复保存保留撤销", () => {
+  const original = expense({ id: "a", status: "已报销", payoutId: "旧批", reimbursedAt: "", payoutDate: "" });
+  const peer = expense({ id: "b", voucherId: "旧凭证", voucherFileName: "旧.pdf" });
+  const other = expense({ ...peer, id: "c" });
+  seed({ expenses: [original, peer, other] });
+  const updates: Expense[][] = [];
+  const stop = useApp.subscribe((state) => updates.push(state.expenses));
+  try {
+    const saved = useApp.getState().upsertExpense({
+      ...original, status: "未报销", payoutId: "", reimbursedAt: "2026-11-29", amount: 0,
+      voucherId: "新凭证", voucherFileName: "新.pdf",
+    }, { expected: original, voucherPeers: [peer] });
+    assert.ok(saved);
+    assert.equal(saved.amount, 0);
+    assert.equal(saved.status, "已报销"); assert.equal(saved.payoutId, "旧批"); assert.equal(saved.reimbursedAt, "");
+    assert.deepEqual(updates, [[saved, { ...peer, voucherId: "新凭证", voucherFileName: "新.pdf" }, other]]);
+    assert.equal(updates[0][2], other);
+    assert.equal(useApp.getState().upsertExpense(saved, { expected: saved, voucherPeers: [] }), saved);
+    assert.equal(updates.length, 1, "重复保存不得生成一条覆盖原撤销操作的改动");
+  } finally { stop(); }
+});
+
+test("慢速购买凭证传完后若选中行有变化、被删除，或新增编号已占用，整次拒绝", () => {
+  const edited = expense({ id: "edited" });
+  const peer = expense({ id: "peer", remark: "初始" });
+  const session = { expected: edited, voucherPeers: [peer] };
+  const next = { ...edited, amount: 200, voucherId: "新凭证" };
+  for (const list of [[edited, { ...peer, remark: "后续修改" }], [edited], [{ ...edited, amount: 300 }, peer], [edited, peer, peer]]) {
+    seed({ expenses: list });
+    assert.equal(useApp.getState().upsertExpense(next, session), false);
+    assert.equal(useApp.getState().expenses, list);
+  }
+  seed({ expenses: [edited] });
+  assert.equal(useApp.getState().upsertExpense(next, { expected: null, voucherPeers: [] }), false);
+  assert.equal(useApp.getState().expenses[0], edited);
+});
+
 test("B17 集成：删除发放 / 人员 → 只记改动前（误删能凭记录还原）", async () => {
   seed({ payments: [payment()], people: [person("张三")] });
   useApp.getState().removePayments(["y1"]);

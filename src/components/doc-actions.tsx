@@ -1,12 +1,14 @@
 import * as React from "react";
 import { Copy, Download, Eye, Pencil, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { downloadBlob } from "~/lib/download";
 import { nasEnabled } from "~/lib/nas-flag";
 import { logOp } from "~/lib/audit";
 import { PreviewModal, previewKindOf, type PreviewTarget } from "~/components/preview";
 import { copyText } from "~/lib/utils";
 import { round2 } from "~/lib/wage";
 import { BOOK_CHANGED_MSG, bookFetch, captureBookRequest } from "~/lib/book-request";
+import { ledgerIdentitySnapshot } from "~/lib/nas-sync";
 
 const DB_NAME = "gongdi-docs";
 const STORE = "docs";
@@ -83,12 +85,14 @@ export async function setDoc(
     await idbSet(id, kind, file, file.name);
     return file.name;
   }
+  const scope = ledgerIdentitySnapshot();
+  if (scope === null) throw new Error("台账正在切换或读取，请稍后上传。");
   const body = new FormData();
   body.set("id", id);
   body.set("kind", kind);
   body.set("file", file, file.name);
   if (opts && opts.replace) body.set("replace", "1");
-  const request = opts?.request ?? bookFetch;
+  const request = opts?.request ?? captureBookRequest();
   const res = await request("/api/doc", { method: "PUT", credentials: "include", body });
   if (res.status === 412) throw new Error(BOOK_CHANGED_MSG);
   if (!res.ok) throw new Error(`文件上传失败（${res.status}）`);
@@ -99,7 +103,8 @@ export async function setDoc(
   } catch {}
   // 服务器模式不再写无台账维度的浏览器副本，避免跨账号/台账读取旧文件。
   // 影像操作也要留痕（以前只记人员/考勤/发放这类台账改动，传/删合同扫描件查不到人）
-  void logOp(opts?.replace ? "更换影像" : "上传影像", `${DOC_KIND_LABEL[kind] || kind} ${name}`, "影像资料");
+  void logOp(opts?.replace ? "更换影像" : "上传影像", `${DOC_KIND_LABEL[kind] || kind} ${name}`, "影像资料", request);
+  if (scope !== ledgerIdentitySnapshot()) throw new Error("台账已变化，上传结果没有关联到当前台账。");
   return name;
 }
 
@@ -108,13 +113,17 @@ export async function removeDoc(id: string, kind: string): Promise<void> {
     await idbDel(id, kind);
     return;
   }
-  const res = await bookFetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
+  const scope = ledgerIdentitySnapshot();
+  if (scope === null) throw new Error("台账正在切换或读取，请稍后删除。");
+  const request = captureBookRequest();
+  const res = await request(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
     method: "DELETE",
     credentials: "include",
   });
   if (res.status === 412) throw new Error(BOOK_CHANGED_MSG);
   if (!res.ok) throw new Error(`文件删除失败（${res.status}）`);
-  void logOp("删除影像", `${DOC_KIND_LABEL[kind] || kind} ${id}`, "影像资料");
+  void logOp("删除影像", `${DOC_KIND_LABEL[kind] || kind} ${id}`, "影像资料", request);
+  if (scope !== ledgerIdentitySnapshot()) throw new Error("台账已变化，删除结果没有应用到当前台账。");
 }
 
 export async function getDocBlob(id: string, kind: string, fileName?: string): Promise<DocBlob | null> {
@@ -137,19 +146,10 @@ export async function getDocBlob(id: string, kind: string, fileName?: string): P
   return idbGet(id, kind);
 }
 
-function triggerDownload(blob: Blob, fileName?: string) {
-  const href = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = href;
-  a.download = fileName || "file";
-  a.click();
-  window.setTimeout(() => URL.revokeObjectURL(href), 3e4);
-}
-
 async function downloadDoc(id: string, kind: string, fileName?: string): Promise<boolean> {
   const hit = await getDocBlob(id, kind, fileName);
   if (!hit) return false;
-  triggerDownload(hit.blob, hit.fileName || fileName || "file");
+  downloadBlob(hit.blob, hit.fileName || fileName || "file");
   return true;
 }
 
@@ -164,7 +164,7 @@ async function copyDoc(id: string, kind: string, fileName?: string): Promise<"im
       return "image";
     } catch {}
   copyText(name);
-  triggerDownload(hit.blob, name);
+  downloadBlob(hit.blob, name);
   return "name";
 }
 
@@ -327,7 +327,7 @@ export function DocActions({
       url,
       name,
       kind: previewKindOf(name, hit.blob.type),
-      download: () => triggerDownload(hit.blob, name),
+      download: () => downloadBlob(hit.blob, name),
     });
   }
   return (

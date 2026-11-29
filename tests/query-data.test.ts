@@ -222,6 +222,20 @@ test("同名歧义保留不同人员行，但不猜测历史归属或重复计�
   assert.deepEqual(buildQuerySlips([results[0], results[2]]), []);
 });
 
+test("只计算当前人或班组时沿用全册的重名、跨组代收和顺序，不选择人员或查无此人时返回空", () => {
+  const roster = [...people, person({ id: "same", name: "张三", team: "另一组" })];
+  const ledger = { people: roster, attendance, payments, range };
+  const all = buildQueryResults(ledger);
+  assert.deepEqual(buildQueryResults({ ...ledger, target: { name: " 李四 " } }), [all[1]]);
+  assert.equal(all[1].collected, 50.2, "保留其他组转来的代收");
+  assert.deepEqual(buildQueryResults({ ...ledger, target: { name: "张三" } }), [all[0], all[2]]);
+  const team = buildQueryResults({ ...ledger, target: { team: "新组" } });
+  assert.deepEqual(team, [all[0]]);
+  assert.equal(team[0].ambiguous, true, "另一组的同名仍参与歧义判定");
+  assert.deepEqual(buildQueryResults({ ...ledger, target: { name: "" } }), []);
+  assert.deepEqual(buildQueryResults({ ...ledger, target: { name: "查无此人" } }), []);
+});
+
 test("工资条范围绑定当前班组，陈旧勾选与重复ID不能打印其他班组人员", () => {
   const results = buildQueryResults({ people, attendance, payments, range });
   assert.deepEqual(queryPrintResults(results, ["p1", "p2", "p1"], "新组").map((row) => row.person.id), ["p1"]);

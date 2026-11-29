@@ -1,4 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
+import { bookResourceUrl } from "~/lib/book-resource";
 import { persistOn } from "~/lib/paths.server";
 import { findPhotoPath, isWritablePhotoDataUrl, photoNameWritable, removePhoto, savePhoto } from "~/lib/assets.server";
 import { auditTenantDelete, gateTenant, needDenied, runInTenant, withTenant } from "~/lib/accounts.server";
@@ -22,13 +23,16 @@ export const Route = createFileRoute("/api/photo")({
         if (!name || !kind) return Response.json({ url: null });
         return withTenant(
           request,
-          async () => {
+          async (t) => {
             const hit = await findPhotoPath(name, kind);
             if (!hit) return Response.json({ url: null, file: null });
             return Response.json({
-              url: `/api/photo-file?name=${encodeURIComponent(name)}&kind=${kind}&v=${encodeURIComponent(hit.file)}`,
+              url: bookResourceUrl(
+                `/api/photo-file?name=${encodeURIComponent(name)}&kind=${kind}&v=${encodeURIComponent(hit.file)}`,
+                { bookId: t.bookId, userId: t.user!.id },
+              ),
               file: hit.file,
-            });
+            }, { headers: { "cache-control": "no-store" } });
           },
           "people.view",
         );

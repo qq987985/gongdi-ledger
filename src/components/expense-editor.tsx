@@ -6,11 +6,13 @@ import { toast } from "sonner";
 import { Button } from "~/components/ui/button";
 import { Input, Label } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
-import { DocActions, prepareNamedFile, setDoc } from "~/components/doc-actions";
+import { renameFile, setDoc, uniqueBase } from "~/components/doc-actions";
+import type { Expense } from "~/lib/types";
+import { blockedWrite } from "~/lib/readonly";
 import { uid } from "~/lib/utils";
 import { localToday } from "~/lib/dates";
 import { round2 } from "~/lib/wage";
-import { numOr } from "~/lib/num";
+import { parseNum } from "~/lib/num";
 import { expenseFormFromDraft } from "~/lib/expense-rules";
 import { useGuardedClose } from "~/lib/confirm-close";
 import {
@@ -42,8 +44,7 @@ export function ExpenseEditor({
   selectedIds: string[];
   names: string[];
   onCancel: () => void;
-  /** 返回 false = 这次没存下去（只读账号被拦下）。此时**不许**复位脏标记 */
-  onSave: (row: any) => void | boolean;
+  onSave: (row: Expense, voucherPeers?: readonly Expense[]) => Expense | false;
   onDelete?: () => void;
   onPrintSingle: (row: any) => void;
   onManagePayout: (id: string) => void;
@@ -70,7 +71,11 @@ export function ExpenseEditor({
   function patch(key: string, value: any) {
     setC((prev: any) => {
       const next = { ...prev, [key]: value };
-      if (key === "qty" || key === "price") next.amount = round2((key === "qty" ? value : next.qty) * (key === "price" ? value : next.price));
+      if (key === "qty" || key === "price") {
+        const qty = parseNum(next.qty), price = parseNum(next.price);
+        const total = qty === null || price === null ? NaN : qty * price;
+        next.amount = Number.isFinite(total) && Number.isFinite(round2(total)) ? round2(total) : "";
+      }
       if (key === "period") next.date = dateFromPeriod(value, prev.date);
       return next;
     });
@@ -78,43 +83,31 @@ export function ExpenseEditor({
   const existingVouchers: any[] = [];
   const seen = new Set<string>();
   for (const e of all) {
-    if (!e.voucherId || !e.voucherFileName || e.voucherId === c.voucherId) continue;
+    if (!e.voucherId || !e.voucherFileName) continue;
     if (seen.has(e.voucherId)) continue;
     seen.add(e.voucherId);
     existingVouchers.push(e);
   }
-  const shareTargets = (all || []).filter((e: any) => selectedIds.includes(e.id) || e.id === c.id);
+  const voucherPeers = all.filter((row) => row.id !== c.id && selectedIds.includes(row.id));
   const siblings = c.payoutId ? (all || []).filter((e: any) => e.payoutId === c.payoutId) : [];
   async function uploadVoucher(file: File) {
-    if (!file || uploadingRef.current || !currentOrWarn()) return;
+    if (!file || uploadingRef.current || !currentOrWarn() || blockedWrite("expenses.edit", "报销费用")) return;
     uploadingRef.current = true; setUploading(true);
     try {
-      if (!c.name.trim()) {
-        toast.error("先填项目名称，凭证按「项目名称-金额」保存");
-        return;
-      }
-      const group = shareTargets.length > 1 ? shareTargets.map((e: any) => (e.id === c.id ? c : e)) : [c];
-      const vid = c.voucherId || uid();
-      const pack = await prepareNamedFile(
-        file,
-        voucherBase(group),
-        (all || []).map((e: any) => e.voucherFileName).filter(Boolean),
-        c.voucherFileName,
-      );
-      if (!pack || !currentOrWarn()) return;
-      const saved = (await setDoc(vid, "expense", pack.file, { replace: pack.replace })) || pack.file.name;
+      const row = validatedDetail();
+      if (!row) return;
+      const group = [row, ...voucherPeers];
+      const scope = voucherPeers.length ? `，共用到这 ${group.length} 笔费用（${group.map((row) => row.name).join("、")}）` : "";
+      if (!confirm(`上传「${file.name}」并保存当前报销信息${scope}？`)) return;
+      // 新锚点与唯一文件名让本次涉及的行单独换用新文件，原件仍供其它行和撤销读取。
+      const vid = uid();
+      const named = renameFile(file, uniqueBase(voucherBase(group), all.map((row) => row.voucherFileName).filter(Boolean)));
+      const saved = await setDoc(vid, "expense", named);
       if (!currentOrWarn()) return;
-      const next = payload({ ...c, id: c.id || uid(), voucherId: vid, voucherFileName: saved });
-      setC(next);
-      // 一张凭证可能挂到同批多笔上：整批都存下去了才复位脏标记（B9）
-      let ok = true;
-      if (onSave(next) === false) ok = false;
-      for (const e of group) {
-        if (e.id === next.id) continue;
-        if (onSave({ ...e, voucherId: vid, voucherFileName: saved }) === false) ok = false;
-      }
-      if (ok) resetDirty();
-      toast.success(group.length > 1 ? `已保存购买凭证，并挂到勾选的 ${group.length} 笔` : `已保存 ${saved}`);
+      const next = { ...row, voucherId: vid, voucherFileName: saved };
+      const committed = onSave(next, voucherPeers);
+      if (committed === false) return;
+      setC(committed); resetDirty();
     } catch (failure) { toast.error(failure instanceof Error ? failure.message : "购买凭证上传失败，已保留填写内容"); }
     finally { uploadingRef.current = false; setUploading(false); }
   }
@@ -122,19 +115,22 @@ export function ExpenseEditor({
     if (isCurrent()) return true;
     toast.error("台账或编辑对象已改变，请重新打开；本次内容没有写入。"); return false;
   }
-  function payload(row: any) {
-    const next = { ...row, amount: round2(numOr(row.amount, 0)) };
-    // 收款信息统一在批次窗口办理，编辑费用不重写已有收款关系。
-    for (const key of ["forWhom", "payBank", "payCardNo", "payAccount", "payoutId", "payoutFileName", "payoutDate", "payoutMethod", "reimbursedAt", "status"]) next[key] = draft[key];
-    return next;
+  function validatedDetail() {
+    if (!c.name.trim()) { toast.error("项目名称必填"); return null; }
+    const amount = parseNum(c.amount);
+    if (amount === null || !Number.isFinite(round2(amount))) {
+      toast.error("请填写有效金额。零金额请填 0。"); return null;
+    }
+    return { ...c, amount: round2(amount) };
   }
   function submit() {
     if (uploadingRef.current || !currentOrWarn()) return null;
-    if (!c.name.trim()) { toast.error("项目名称必填"); return null; }
+    const next = validatedDetail();
+    if (!next) return null;
     if (needsVoucher(c.payMethod) && !c.voucherFileName && !confirm("购买不是现金，还没上传凭证。仍要保存？")) return null;
-    const next = payload({ ...c, id: c.id || uid() });
-    if (onSave(next) === false) return null;
-    setC(next); resetDirty(); return next;
+    const committed = onSave(next);
+    if (committed === false) return null;
+    setC(committed); resetDirty(); return committed;
   }
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-ink/35 p-0 print:hidden md:items-center md:p-6" onClick={() => { if (!uploadingRef.current) requestClose(); }}>
@@ -191,13 +187,13 @@ export function ExpenseEditor({
             <Input value={c.unit} onChange={(e) => patch("unit", e.target.value)} />
           </Field>
           <Field label="数量">
-            <Input type="number" step="0.01" value={c.qty} onChange={(e) => patch("qty", Number(e.target.value) || 0)} />
+            <Input type="number" step="0.01" value={c.qty ?? ""} onChange={(e) => patch("qty", e.target.value)} />
           </Field>
           <Field label="单价">
-            <Input type="number" step="0.01" value={c.price} onChange={(e) => patch("price", Number(e.target.value) || 0)} />
+            <Input type="number" step="0.01" value={c.price ?? ""} onChange={(e) => patch("price", e.target.value)} />
           </Field>
           <Field label="金额">
-            <Input type="number" step="0.01" value={c.amount} onChange={(e) => patch("amount", Number(e.target.value) || 0)} />
+            <Input type="number" step="0.01" value={c.amount ?? ""} onChange={(e) => patch("amount", e.target.value)} />
           </Field>
           <Field label="购买支付方式">
             <select className="field-select w-full" value={c.payMethod || "现金"} onChange={(e) => patch("payMethod", e.target.value)}>
@@ -225,6 +221,7 @@ export function ExpenseEditor({
               existingVouchers.length ? (
                 <select
                   className="h-8 max-w-40 rounded-sm border border-line bg-surface px-2 text-[11px]"
+                  aria-label="选用已有购买凭证"
                   value={c.voucherId || ""}
                   onChange={(e) => {
                     const id = e.target.value;
@@ -237,7 +234,7 @@ export function ExpenseEditor({
                     setC((prev: any) => ({ ...prev, voucherId: id, voucherFileName: hit?.voucherFileName || prev.voucherFileName }));
                   }}
                 >
-                  <option value="">单独上传</option>
+                  <option value="">不使用已有凭证</option>
                   {existingVouchers.map((e: any) => (
                     <option value={e.voucherId} key={e.voucherId}>
                       {e.voucherFileName}
@@ -247,10 +244,9 @@ export function ExpenseEditor({
               ) : null
             }
             onFile={uploadVoucher}
-            onDeleted={() => {
-              const next = { ...c, voucherFileName: "", voucherId: "" };
-              setC(next);
-              onSave(next);
+            onUnlink={() => {
+              setC((row: Expense) => ({ ...row, voucherFileName: "", voucherId: "" }));
+              markDirty();
             }}
           />
           <section className="py-4">

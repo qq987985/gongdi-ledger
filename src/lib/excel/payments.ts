@@ -6,6 +6,7 @@ import { parseNum } from "../num";
 import type { Payment } from "../types";
 import {
   isTotalRow,
+  isInsuranceSheet,
   normalizeDate,
   noteSheet,
   parseNumber,
@@ -41,7 +42,9 @@ export function parsePaymentSheet(buf: ArrayBuffer | Uint8Array): Payment[] {
 
 function paymentRecords(buf: ArrayBuffer | Uint8Array): Row[] {
   const wb = readWb(buf);
-  const preferred = wb.SheetNames.find((n) => n.includes("发放")) || wb.SheetNames[0];
+  const sheets = wb.SheetNames.filter((n) => !isInsuranceSheet(n) && !n.includes("说明"));
+  const preferred = sheets.find((n) => n.includes("发放")) || sheets[0];
+  if (!preferred) return [];
   return sheetRecords(wb.Sheets[preferred]);
 }
 

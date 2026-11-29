@@ -147,3 +147,55 @@ test("模板下载不算「导出」，不写入操作记录（避免噪音）",
   const after = (await auditRows(adminCookie)).filter((e) => e.module === "导出").length;
   assert.equal(after, before, "下载空白模板不是数据导出");
 });
+
+test("总台账按合同所属年度导出合同及全部明细，考勤分项只附考勤与工资汇总", async () => {
+  const { emptyContract, normalizeEntry } = await import("../src/lib/contracts");
+  const { parseContractWorkbook } = await import("../src/lib/excel/contracts");
+  const { read } = await import("xlsx");
+  const current = { ...emptyContract(2026), id: "c26", code: "A26", name: "合成合同甲" };
+  const prior = { ...emptyContract(2025), id: "c25", code: "A25", name: "合成合同乙" };
+  const entries = [current, prior].flatMap((contract) =>
+    (["report", "invoice", "receipt"] as const).map((kind, i) =>
+      normalizeEntry({ contractId: contract.id, kind, date: "2026-06-13", amount: (i + 1) * 100 })));
+  const put = await ledgerPut({ request: new Request("http://local/api/ledger", {
+    method: "PUT", headers: { cookie: adminCookie, "content-type": "application/json" },
+    body: JSON.stringify({
+      people: [], attendance: [], payments: [], contracts: [current, prior], contractEntries: entries,
+      insurancePolicies: [{ id: "pol", policyNo: "P26", name: "测试保单" }], insuranceMembers: [],
+    }),
+  }) });
+  assert.equal(put.status, 200);
+  const get = async (kind: string, scope: string) => {
+    const res = await kindGet({
+      request: new Request(`http://local/api/file/${kind}?${scope}`, { headers: { cookie: adminCookie } }),
+      params: { kind },
+    });
+    assert.equal(res.status, 200);
+    return res.arrayBuffer();
+  };
+  for (const [scope, years] of [
+    ["scope=all", [2025, 2026]],
+    ["scope=range&fromY=2026&fromM=2&toY=2026&toM=5", [2026]],
+  ] as const) {
+    const book = parseContractWorkbook(await get("export", scope));
+    assert.deepEqual(book.contracts.map((c) => c.year).sort(), years);
+    for (const contract of book.contracts) {
+      assert.deepEqual(book.entries.filter((e) => e.contractId === contract.id).map((e) => [e.kind, e.amount]),
+        [["report", 100], ["invoice", 200], ["receipt", 300]]);
+    }
+  }
+  const sheets = read(await get("attendance-export", "scope=all"), { type: "array" }).SheetNames;
+  assert.ok(sheets.includes("汇总"));
+  assert.equal(sheets.some((n) => /保险|合同|报量|开票|收款|报销/.test(n)), false);
+});
+
+test("有导出权的考勤发放成员可以导出本模块，整本导出需要其他模块查看权", async () => {
+  assert.equal((await authPost({
+    op: "createUser", name: "考勤成员", username: "u_hr", password: "12345678", joinCurrent: "1", preset: "hr",
+  }, adminCookie)).status, 200);
+  const cookie = await cookieOf(await authPost({ op: "login", username: "u_hr", password: "12345678" }));
+  for (const [kind, status] of [["attendance-export", 200], ["payment-export", 200], ["export", 403], ["contract-export", 403]] as const) {
+    const r = await kindGet({ request: new Request(`http://local/api/file/${kind}`, { headers: { cookie } }), params: { kind } });
+    assert.equal(r.status, status, kind);
+  }
+});

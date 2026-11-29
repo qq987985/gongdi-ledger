@@ -54,6 +54,7 @@ export interface PendingBatchPlan {
   noShould: string[];
   /** 被当前搜索（关键词）排除在外的人 */
   filteredOut: number;
+  ambiguous: string[];
   /** 参与判定的人数（items + hasPending + settled + noShould + filteredOut） */
   headcount: number;
 }
@@ -101,11 +102,12 @@ export function planPendingBatch(input: PendingBatchInput): PendingBatchPlan {
     settled: [],
     noShould: [],
     filteredOut: 0,
+    ambiguous: [],
     headcount: 0,
   };
 
   // 同名只算一次：重名在 store 层是被拒绝的，但 Excel 导入的脏数据可能带进来 ——
-  // 真出现重名时按名字生成两次，等于把这笔钱记两遍（宁可少一条也不重复记账）。
+  // 同名按一组提示；归属明确之后才能为个人生成待发。
   const seen = new Set<string>();
   for (const person of people) {
     const name = nameKey(person.name);
@@ -118,6 +120,10 @@ export function planPendingBatch(input: PendingBatchInput): PendingBatchPlan {
     }
     plan.headcount += 1;
     const row = rowByName.get(name);
+    if (row?.ambiguous) {
+      plan.ambiguous.push(name);
+      continue;
+    }
     const should = row ? row.yearPayAmt : 0;
     const paid = row ? row.paid : 0;
     if (should <= 0) {
@@ -143,6 +149,7 @@ export function planPendingBatch(input: PendingBatchInput): PendingBatchPlan {
 /** 计划里需要如实告知用户的跳过原因（预览与「已生成」提示共用同一句，不许各写一套） */
 export function planSkipNote(plan: PendingBatchPlan): string {
   const parts: string[] = [];
+  if (plan.ambiguous.length) parts.push(`同名待核对 ${plan.ambiguous.join("、")}，已跳过`);
   if (plan.hasPending.length) parts.push(`已有待发放记录 ${plan.hasPending.length} 人（不重复生成）`);
   if (plan.settled.length) parts.push(`应发已结清 ${plan.settled.length} 人`);
   if (plan.noShould.length) parts.push(`本年无应发 ${plan.noShould.length} 人`);

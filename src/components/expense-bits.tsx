@@ -102,7 +102,7 @@ export function VoucherSlot({
   optional,
   extra,
   onFile,
-  onDeleted,
+  onUnlink,
 }: {
   title: string;
   hint: string;
@@ -112,7 +112,7 @@ export function VoucherSlot({
   optional?: boolean;
   extra?: React.ReactNode;
   onFile: (file: File) => void;
-  onDeleted: () => void;
+  onUnlink: () => void;
 }) {
   const ref = React.useRef<HTMLInputElement>(null);
   return (
@@ -122,7 +122,7 @@ export function VoucherSlot({
       onDrop={(e) => {
         e.preventDefault();
         const f = e.dataTransfer.files?.[0];
-        if (f && confirm(`确认上传「${f.name}」？`)) onFile(f);
+        if (f) onFile(f);
       }}
     >
       <span className="w-14 shrink-0 text-xs font-medium">{title}</span>
@@ -139,7 +139,7 @@ export function VoucherSlot({
         onChange={(e) => {
           const f = e.target.files?.[0];
           e.target.value = "";
-          if (f && confirm(`确认上传「${f.name}」？`)) onFile(f);
+          if (f) onFile(f);
         }}
       />
       <button
@@ -149,7 +149,12 @@ export function VoucherSlot({
       >
         {fileName ? "更换" : "上传"}
       </button>
-      {fileName ? <DocActions id={id || "pending"} kind={kind} fileName={fileName} onDeleted={onDeleted} /> : null}
+      {fileName ? <>
+        <DocActions id={id} kind={kind} fileName={fileName} readOnly />
+        <button type="button" className="rounded-sm border border-line px-1.5 py-0.5 text-[11px] hover:text-danger" onClick={onUnlink}>
+          移除本笔关联
+        </button>
+      </> : null}
     </div>
   );
 }

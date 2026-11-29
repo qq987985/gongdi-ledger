@@ -1,3 +1,4 @@
+import { ExportLink } from "~/components/export-link";
 import * as React from "react";
 import { Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
@@ -7,7 +8,7 @@ import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
 import { WideTable, usePager, ThHint } from "~/components/wide-table";
-import { Need, ReadonlyNotice, useCanSave } from "~/components/can";
+import { Need, ReadonlyNotice, useCan, useCanSave } from "~/components/can";
 import { ContractImport } from "~/components/excel-import";
 import { ContractEditor } from "~/components/contract-editor";
 import { useApp } from "~/lib/store";
@@ -193,6 +194,7 @@ function ContractsPage() {
   const [editing, setEditing] = React.useState<ContractRecord | null>(null);
   const [creating, setCreating] = React.useState(false);
   // 只读账号：新增/编辑/保存/删除入口一律拦（A 组报告第 17 项同源）
+  const canExportContract = useCan("export.use");
   const canEditContract = useCanSave("contracts.edit");
   const list = React.useMemo(() => {
     let rows = contracts;
@@ -256,12 +258,14 @@ function ContractsPage() {
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <a className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" href="/api/file/contract-export">
+              <ExportLink className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" kind="contract-export">
                 导出合同表
-              </a>
+              </ExportLink>
               <ContractImport />
               <Button
                 type="button"
+                disabled={!canExportContract}
+                title={canExportContract ? undefined : "需要导出权限"}
                 onClick={async () => {
                   const { writeCenteredXlsx } = await import("~/lib/xlsx-center");
                   const buf = await writeCenteredXlsx(buildContractWorkbook({ contracts, entries: contractEntries }));

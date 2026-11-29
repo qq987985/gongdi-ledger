@@ -100,23 +100,34 @@ export function groupTotals(groups: LeaderGroup[]): { count: number; days: numbe
   };
 }
 
-/**
- * 互挂保单（组合险）的目标 id（决策三 1.8.5）：从 `fromId` 出发，包含
- * ①它自己指向的那张 ②反向指向它的那些。从页面 `syncLinked` 机械提取（§12.1），行为逐字不变。
- *
- * **不跨保单去重**：名单只是被**复制**到各互挂保单，各保单仍按自己的名单单独结算人数与保费
- * （去重会改口径，业务上每张保单各自计费是事实）。
- */
-export function linkedPolicyTargets(
-  policies: Pick<InsurancePolicy, "id" | "linkedPolicyId">[],
-  fromId: string,
-): string[] {
-  const targets = new Set<string>();
-  const from = policies.find((p) => p.id === fromId);
-  if (from?.linkedPolicyId && from.linkedPolicyId !== fromId) targets.add(from.linkedPolicyId);
-  for (const p of policies) {
-    if (p.linkedPolicyId === fromId && p.id !== fromId) targets.add(p.id);
+type PolicyLink = Pick<InsurancePolicy, "id" | "linkedPolicyId">;
+export type PolicyPair = { partnerId: string; conflict: boolean };
+
+/** 孤立的一对可由旧数据单向连结。多方占用、缺失目标和自连均须先人工解除。 */
+export function policyPairs(policies: PolicyLink[]): Map<string, PolicyPair> {
+  const neighbors = new Map(policies.map((p) => [p.id, new Set<string>()]));
+  for (const { id, linkedPolicyId } of policies) {
+    if (!linkedPolicyId) continue;
+    neighbors.get(id)!.add(linkedPolicyId);
+    neighbors.get(linkedPolicyId)?.add(id);
   }
-  return [...targets];
+  const pairs = new Map<string, PolicyPair>();
+  for (const [id, links] of neighbors) {
+    const [other] = links;
+    const valid = links.size === 1 && other !== id && neighbors.get(other)?.size === 1;
+    pairs.set(id, { partnerId: valid ? other : "", conflict: links.size > 0 && !valid });
+  }
+  return pairs;
 }
 
+export function canPairPolicies(pairs: Map<string, PolicyPair>, sourceId: string, targetId: string): boolean {
+  const target = pairs.get(targetId);
+  return !!target && sourceId !== targetId && !pairs.get(sourceId)?.conflict && !target.conflict &&
+    (!target.partnerId || target.partnerId === sourceId);
+}
+
+/** 只有归属明确的一对共享名单，各自的保费仍独立计算。 */
+export function linkedPolicyTargets(policies: PolicyLink[], fromId: string): string[] {
+  const partner = policyPairs(policies).get(fromId)?.partnerId;
+  return partner ? [partner] : [];
+}

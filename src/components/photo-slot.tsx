@@ -17,6 +17,19 @@ const LABELS: Record<string, string> = {
   ic: "IC卡",
 };
 
+function photoReadFailed(error: unknown) {
+  toast.error(error instanceof Error ? error.message : "照片读取失败，请重新打开后再试。");
+}
+
+async function copyWithFeedback(source: string, name: string) {
+  try {
+    if (await copyPhoto(source, name) === "clipboard") toast.success("图片已复制，可粘贴到微信 / WPS");
+    else toast.message("当前环境不能写剪贴板，已改为下载，从下载里打开再复制");
+  } catch (error) {
+    photoReadFailed(error);
+  }
+}
+
 export function usePhotoFlags(names: string[], nonce = 0) {
   const [flags, setFlags] = React.useState<Record<string, import("~/lib/photos").PhotoFlags>>({});
   const key = names.join("\n");
@@ -150,9 +163,7 @@ export function IdCardSlot({
   async function copyFace(which: "front" | "back") {
     const pic = which === "back" ? back : front;
     if (!pic) return;
-    if ((await copyPhoto(pic, `${name}-身份证-${which === "back" ? "反面" : "正面"}.png`)) === "clipboard")
-      toast.success("图片已复制，可粘贴到微信 / WPS");
-    else toast.message("当前环境不能写剪贴板，已改为下载，从下载里打开再复制");
+    await copyWithFeedback(pic, `${name}-身份证-${which === "back" ? "反面" : "正面"}.png`);
   }
   const shown = face === "back" && back ? back : front;
   const btnFill = "btn inline-flex flex-1 items-center justify-center whitespace-nowrap rounded-sm bg-accent text-xs font-medium text-accent-fg";
@@ -270,7 +281,7 @@ export function IdCardSlot({
                   <button
                     type="button"
                     className={btnGhost}
-                    onClick={() => downloadPhoto(name, face === "back" ? "idBack" : "id", shown)}
+                    onClick={() => downloadPhoto(name, face === "back" ? "idBack" : "id", shown).catch(photoReadFailed)}
                   >
                     <Download className="mr-1 size-3" /> 下载
                   </button>
@@ -439,15 +450,11 @@ function SinglePhotoSlot({
               <button
                 type="button"
                 className={btnGhost}
-                onClick={async () => {
-                  if ((await copyPhoto(url, `${name}-${label}.png`)) === "clipboard")
-                    toast.success("图片已复制，可粘贴到微信 / WPS");
-                  else toast.message("当前环境不能写剪贴板，已改为下载，从下载里打开再复制");
-                }}
+                onClick={() => void copyWithFeedback(url, `${name}-${label}.png`)}
               >
                 <Copy className="mr-1 size-3" /> 复制
               </button>
-              <button type="button" className={btnGhost} onClick={() => downloadPhoto(name, kind, url)}>
+              <button type="button" className={btnGhost} onClick={() => downloadPhoto(name, kind, url).catch(photoReadFailed)}>
                 <Download className="mr-1 size-3" /> 下载
               </button>
               {!readOnly ? (

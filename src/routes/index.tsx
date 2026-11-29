@@ -42,6 +42,7 @@ function Home() {
       teamCount={teams.length}
       monthsFilled={monthsFilled}
       should={should}
+      ambiguousCount={summary.ambiguousCount}
       noWage={noWage}
       paid={paid}
       proxyAmt={proxyAmt}
@@ -61,6 +62,7 @@ function Home() {
       teamCount={teams.length}
       monthsFilled={monthsFilled}
       should={should}
+      ambiguousCount={summary.ambiguousCount}
       noWage={noWage}
       paid={paid}
       proxyAmt={proxyAmt}
@@ -84,6 +86,7 @@ type HomeProps = {
   monthsFilled: number;
   should: number;
   noWage: number;
+  ambiguousCount: number;
   paid: number;
   /** 其中代发（代收）金额：有发放日期但收款人非本人 —— 是 `paid` 的**子集**，不减已发（1.8.6） */
   proxyAmt: number;
@@ -155,7 +158,7 @@ function NewHome(p: HomeProps) {  const unavailable = p.monthsFilled < 12 ? `${1
       <section className="grid grid-cols-2 gap-3 md:grid-cols-5">
         <Kpi label="在册人员" value={String(p.peopleCount)} hint={`${p.teamCount} 个班组 · 各年共用`} icon="👥" tone="bg-pink-100 text-pink-600" />
         <Kpi label="已录月份" value={`${p.monthsFilled} / 12`} hint={`${p.year} 年`} icon="📆" tone="bg-cyan-100 text-cyan-600" />
-        <Kpi label="应发合计" value={`¥${money(p.should)}`} hint={p.noWage ? `${p.noWage} 人未设工资` : "已按规则计算"} icon="¥" tone="bg-green-100 text-green-600" />
+        <Kpi label="应发合计" value={`¥${money(p.should)}`} hint={p.ambiguousCount ? `${p.ambiguousCount} 组同名待核对，应发暂未计入` : p.noWage ? `${p.noWage} 人未设工资` : "已按规则计算"} icon="¥" tone="bg-green-100 text-green-600" />
         <Kpi label="已发放" value={`¥${money(p.paid)}`} hint={paidHint(p)} icon="💸" tone="bg-orange-100 text-orange-600" />
         <Kpi label={`${p.year} 年应收`} value={`¥${money(p.contractPay)}`} hint="含税报量 × 合同比例" icon="📄" tone="bg-violet-100 text-violet-600" />
       </section>
@@ -236,7 +239,7 @@ function ClassicHome(p: HomeProps) {
       <section className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <Stat label="在册人员" value={String(p.peopleCount)} hint={`${p.teamCount} 个班组 · 各年共用`} />
         <Stat label="已录月份" value={`${p.monthsFilled} / 12`} hint={`${p.year} 年`} />
-        <Stat label="应发合计" value={`¥${money(p.should)}`} hint={p.noWage ? `${p.noWage} 人未设工资` : "已按规则计算"} />
+        <Stat label="应发合计" value={`¥${money(p.should)}`} hint={p.ambiguousCount ? `${p.ambiguousCount} 组同名待核对，应发暂未计入` : p.noWage ? `${p.noWage} 人未设工资` : "已按规则计算"} />
         <Stat label="已发放" value={`¥${money(p.paid)}`} hint={paidHint(p)} />
       </section>
       {p.pendingAmt ? (

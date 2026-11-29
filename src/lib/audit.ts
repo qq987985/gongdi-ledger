@@ -12,9 +12,9 @@ let warned = false;
  * 结果审计写不进去（NAS 权限、并发写坏、会话过期）时用户完全无感，
  * 打开「操作记录」只看到空白，却以为是自己没操作。
  */
-export async function logOp(action: string, detail = "", module = ""): Promise<void> {
+export async function logOp(action: string, detail = "", module = "", request: typeof bookFetch = bookFetch): Promise<void> {
   try {
-    const r = await bookFetch("/api/audit", {
+    const r = await request("/api/audit", {
       method: "POST",
       credentials: "include",
       headers: { "content-type": "application/json" },

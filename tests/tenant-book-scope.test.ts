@@ -224,3 +224,53 @@ test("旧标签的账户操作携带旧会话预期时不会切换当前账号�
   assert.equal((await response.json()).contextChanged, true);
   assert.equal(response.headers.has("set-cookie"), false);
 });
+
+test("照片链接绑定生成时的账号和台账，合法的无归属旧链接仍按当前会话读取", async () => {
+  const photo = (await import("../src/routes/api/photo")).Route.options.server!.handlers as unknown as { GET: Handler; PUT: Handler };
+  const file = (await import("../src/routes/api/photo-file")).Route.options.server!.handlers as unknown as { GET: Handler };
+  const dataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9WlTrQAAAABJRU5ErkJggg==";
+  const get = (path: string, cookie: string) => file.GET({ request: new Request(new URL(path, "http://local"), { headers: { cookie } }) });
+  const put = await photo.PUT({ request: new Request("http://local/api/photo", {
+    method: "PUT", headers: { cookie: memberCookie, "content-type": "application/json" },
+    body: JSON.stringify({ name: "合成样本", kind: "ic", dataUrl }),
+  }) });
+  assert.equal(put.status, 200);
+  const metadata = await photo.GET({ request: new Request("http://local/api/photo?name=合成样本&kind=ic", { headers: { cookie: memberCookie } }) });
+  const path = (await metadata.json()).url;
+  const url = new URL(path, "http://local");
+  assert.equal(url.searchParams.get("expectedUser"), memberId);
+  assert.equal(url.searchParams.get("expectedBook"), book2);
+  const bytes = await get(path, memberCookie);
+  assert.equal(bytes.status, 200);
+  assert.match(bytes.headers.get("cache-control") || "", /no-store/);
+  assert.deepEqual(Buffer.from(await bytes.arrayBuffer()), Buffer.from(dataUrl.split(",")[1], "base64"));
+  const changed = await authPost({ op: "useBook", id: "default" }, memberCookie);
+  assert.equal(changed.status, 200);
+  const memberDefault = await cookieOf(changed);
+  assert.equal((await get(path, memberDefault)).status, 412);
+  const adminCurrent = await authPost({ op: "useBook", id: book2 }, adminCookie);
+  assert.equal(adminCurrent.status, 200);
+  assert.equal((await get(path, await cookieOf(adminCurrent))).status, 412);
+  assert.equal((await get(path, "")).status, 401);
+  url.searchParams.delete("expectedUser");
+  assert.equal((await get(url.href, memberCookie)).status, 412);
+  url.searchParams.delete("expectedBook");
+  assert.equal((await get(url.href, memberCookie)).status, 200);
+});
+
+test("导出链接按页面所属的台账核对，过期链接不给出另一册的表格", async () => {
+  const { bookResourceUrl } = await import("../src/lib/book-resource");
+  const route = (await import("../src/routes/api/file/$kind")).Route.options.server!.handlers as unknown as {
+    GET: (ctx: { request: Request; params: { kind: string } }) => Promise<Response>;
+  };
+  const exportTable = (url: string) => route.GET({
+    params: { kind: "people-export" }, request: new Request(new URL(url, "http://local"), { headers: { cookie: memberCookie } }),
+  });
+  const current = bookResourceUrl("/api/file/people-export?scope=all", { bookId: book2, userId: memberId });
+  const stale = bookResourceUrl("/api/file/people-export?scope=all", { bookId: "default", userId: memberId });
+  assert.equal(new URL(current, "http://local").searchParams.get("scope"), "all");
+  assert.match((await exportTable(current)).headers.get("content-disposition") || "", /xlsx/);
+  const blocked = await exportTable(stale);
+  assert.equal(blocked.status, 412);
+  assert.equal(blocked.headers.has("content-disposition"), false);
+});

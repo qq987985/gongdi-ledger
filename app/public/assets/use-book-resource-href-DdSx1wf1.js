@@ -1,0 +1,1 @@
+import{D as e,F as t,In as n,Mn as r,cn as i}from"./index-DhBhz1ua.js";var a=n(r(),1);function o(n){return(0,a.useSyncExternalStore)(t,e,()=>null)===null?void 0:i(n)}export{o as t};

@@ -1,3 +1,4 @@
+import { ExportLink } from "~/components/export-link";
 import * as React from "react";
 import { toast } from "sonner";
 import { createFileRoute } from "@tanstack/react-router";
@@ -218,9 +219,9 @@ function PaymentsPage() {
           </div>
           <div className="flex flex-wrap gap-2">
             <TplLink href="/api/file/payment-template" filename="发放记录导入模板.xlsx" />
-            <a className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" href="/api/file/payment-export">
+            <ExportLink className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" kind="payment-export">
               导出全部发放
-            </a>
+            </ExportLink>
             <PaymentImport />
             {/* B15：30 人发工资不用开 30 次弹窗 —— 按当前年份的应发一次生成「待发放」（日期留空），
                 先出预览（名单 + 每人金额 + 合计）再落盘；只读账号 / 无 payments.edit 直接拦下 */}

@@ -1,6 +1,7 @@
 import { nasEnabled } from "./nas-flag";
 import { logOp } from "./audit";
-import { bookFetch } from "./book-request";
+import { downloadBlob } from "./download";
+import { bookFetch, captureResourceRead } from "./book-request";
 
 const DB_NAME = "gongdi-photos";
 const STORE = "photos";
@@ -176,10 +177,10 @@ export function fileToDataUrl(file: File): Promise<string> {
   });
 }
 
-function extOf(dataUrl: string): string {
-  if (dataUrl.includes("image/png")) return "png";
-  if (dataUrl.includes("image/webp")) return "webp";
-  if (dataUrl.includes("image/bmp")) return "bmp";
+function extOf(mimeType: string): string {
+  if (mimeType === "image/png") return "png";
+  if (mimeType === "image/webp") return "webp";
+  if (mimeType === "image/bmp") return "bmp";
   return "jpg";
 }
 
@@ -205,33 +206,31 @@ function dataUrlToBlob(dataUrl: string): Blob {
 
 async function srcToBlob(src: string): Promise<Blob> {
   if (src.startsWith("data:")) return dataUrlToBlob(src);
-  return (await fetch(src, { credentials: "include" })).blob();
+  const response = await bookFetch(src, { credentials: "include" });
+  if (response.status === 412) throw new Error("账号或台账已切换，请从当前台账重新打开照片。");
+  if (!response.ok) throw new Error(`照片读取失败（${response.status}）`);
+  return response.blob();
 }
 
-export function downloadPhoto(name: string, kind: string, dataUrl: string): void {
-  srcToBlob(dataUrl).then((blob) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = photoFileName(name, kind, extOf(dataUrl) === "jpg" && !dataUrl.startsWith("data:") ? "png" : extOf(dataUrl));
-    a.style.display = "none";
-    document.body.appendChild(a);
-    a.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
-    window.setTimeout(() => {
-      a.remove();
-      URL.revokeObjectURL(url);
-    }, 2e3);
-  });
+export async function downloadPhoto(name: string, kind: string, source: string): Promise<void> {
+  const check = captureResourceRead();
+  const blob = await srcToBlob(source);
+  check();
+  downloadBlob(blob, photoFileName(name, kind, extOf(blob.type)));
 }
 
 export async function copyPhoto(dataUrl: string, filename = "photo.png"): Promise<"clipboard" | "download"> {
+  const check = captureResourceRead();
   const blob = await srcToBlob(dataUrl);
+  check();
   const png =
     blob.type === "image/png"
       ? blob
       : await new Promise<Blob>((resolve, reject) => {
           const img = new Image();
+          const objectUrl = URL.createObjectURL(blob);
           img.onload = () => {
+            URL.revokeObjectURL(objectUrl);
             const c = document.createElement("canvas");
             c.width = img.naturalWidth || img.width;
             c.height = img.naturalHeight || img.height;
@@ -243,22 +242,20 @@ export async function copyPhoto(dataUrl: string, filename = "photo.png"): Promis
             ctx.drawImage(img, 0, 0);
             c.toBlob((b) => resolve(b || blob), "image/png");
           };
-          img.onerror = () => reject(new Error("decode"));
-          img.src = dataUrl;
+          img.onerror = () => {
+            URL.revokeObjectURL(objectUrl);
+            reject(new Error("无法读取图片内容，请重新上传有效的照片。"));
+          };
+          img.src = objectUrl;
         });
+  check();
   try {
     if (navigator.clipboard && "ClipboardItem" in window) {
       await navigator.clipboard.write([new ClipboardItem({ [png.type]: png })]);
       return "clipboard";
     }
   } catch {}
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 2e3);
+  check();
+  downloadBlob(png, filename);
   return "download";
 }

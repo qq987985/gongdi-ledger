@@ -24,7 +24,7 @@ let dismissNextDialog = false;
 const routeFailures = [];
 let ledgerWrites = 0;
 let docWrites = 0;
-let docDeletes = 0;
+let expenseDocDeletes = 0, otherDocDeletes = 0;
 let atomicPair = null;
 const halfBatches = [];
 const clean = (s) => String(s).normalize("NFKC").replace(/\s/g, "");
@@ -38,7 +38,10 @@ page.on("dialog", async (dialog) => {
 page.on("request", (request) => {
   const url = new URL(request.url());
   if (url.pathname === "/api/doc" && request.method() === "PUT") docWrites++;
-  if (url.pathname === "/api/doc" && request.method() === "DELETE") docDeletes++;
+  if (url.pathname === "/api/doc" && request.method() === "DELETE") {
+    if (["expense", "payout"].includes(url.searchParams.get("kind"))) expenseDocDeletes++;
+    else otherDocDeletes++;
+  }
   if (url.pathname !== "/api/ledger" || request.method() !== "PUT") return;
   ledgerWrites++;
   if (!atomicPair) return;
@@ -127,39 +130,44 @@ async function exposePull() {
     window.__expensePayoutPull = functions[0];
   });
 }
-async function holdDoc({ passthrough = false } = {}) {
-  let release, reached, finished;
+async function holdDoc({ passthrough = false, afterServer = false, method = "PUT" } = {}) {
+  let release, reached, failedRequest, finished;
   const gate = new Promise((resolve) => { release = resolve; });
-  const requested = new Promise((resolve) => { reached = resolve; });
+  const requested = new Promise((resolve, reject) => { reached = resolve; failedRequest = reject; });
   const completed = new Promise((resolve) => { finished = resolve; });
   const active = new Set();
   const failures = [];
   const handler = (route) => {
-    const isPut = route.request().method() === "PUT";
+    const matches = route.request().method() === method;
     const task = (async () => {
       try {
-        if (!isPut) return await route.continue();
+        if (!matches) return await route.continue();
+        const response = afterServer ? await route.fetch() : undefined;
+        if (response) assert.equal(response.status(), 200);
         reached(); await gate;
-        if (passthrough) await route.continue();
+        if (response) await route.fulfill({ response });
+        else if (passthrough) await route.continue();
         else await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ fileName: "合成延迟收款回单.png" }) });
       } catch (error) {
         // 路由回调不能产生未处理拒绝，必须经 remove() 回到主流程写出 failure.txt。
         const detail = `${route.request().method()} /api/doc：${error.stack || error}`;
         failures.push(detail); routeFailures.push(detail);
-      } finally { if (isPut) finished(); }
+        if (matches) failedRequest(error);
+      } finally { if (matches) finished(); }
     })();
     active.add(task);
     void task.then(() => active.delete(task), () => active.delete(task));
     return task;
   };
-  await page.route("**/api/doc", handler);
+  const docRoute = /\/api\/doc(?:\?|$)/;
+  await page.route(docRoute, handler);
   return {
     requested, release,
     remove: async () => {
       // release() 只打开闸门；fulfill/continue 真正完成前不能 unroute，否则会二次处理同一请求。
       await completed;
       while (active.size) await Promise.all([...active]);
-      await page.unroute("**/api/doc", handler);
+      await page.unroute(docRoute, handler);
       assert.deepEqual(failures, [], "阻塞上传的路由处理失败");
     },
   };
@@ -313,7 +321,9 @@ try {
   const receiptPreview = page.getByRole("dialog", { name: `预览：${oldA.payoutFileName}`, exact: true });
   await receiptPreview.waitFor();
   await page.keyboard.press("Escape"); await receiptPreview.waitFor({ state: "hidden" });
-  await fileRow.getByRole("link", { name: "打开收款批次", exact: true }).click();
+  const batchLink = fileRow.getByRole("link", { name: "打开收款批次", exact: true });
+  const batchHref = await batchLink.getAttribute("href");
+  await batchLink.click();
   await modal().waitFor();
   assert.equal(await modal().getByTestId("expense-payout-members").locator("[data-expense-id]").count(), 2, "从影像页进入时必须打开完整批次");
   assert.ok(await modal().getByText(oldA.payoutFileName, { exact: true }).isVisible());
@@ -417,6 +427,87 @@ try {
   await expenseEditor.getByRole("button", { name: "关闭", exact: true }).click();
   report.push({ scenario: "purchase-upload-locks-editing-and-duplicate-selection-until-complete", passed: true });
 
+  const saveDetail = () => expenseEditor.getByRole("button", { name: "保存报销信息", exact: true }).click();
+  const closeDetail = () => expenseEditor.getByRole("button", { name: "关闭", exact: true }).click();
+  async function editDetail(name) {
+    await page.getByRole("row").filter({ has: page.getByRole("checkbox", { name: `选择 ${name}`, exact: true }) }).getByRole("button", { name: "编辑", exact: true }).click();
+  }
+  // 新增后再次点保存，依然能整笔撤销；编辑历史到账信息为空的费用不会补成当天。
+  before = await load(missingDates);
+  await page.getByRole("button", { name: "新增报销", exact: true }).click();
+  await expenseEditor.getByLabel("项目 *", { exact: true }).fill("合成新增");
+  await amount.fill("33.30"); await saveDetail();
+  await persisted((data) => data.expenses.some((row) => row.name === "合成新增" && row.amount === 33.3));
+  await saveDetail(); await closeDetail();
+  await page.getByRole("button", { name: "撤销新增报销", exact: true }).click();
+  current = await persisted((data) => data.expenses.length === before.expenses.length);
+  assert.deepEqual(current.expenses, before.expenses);
+  await editDetail("旧批甲材料"); await amount.fill(""); await saveDetail();
+  assert.equal((await ledger()).expenses.find((row) => row.id === "a1").amount, 100);
+  await amount.fill("0"); await saveDetail(); await closeDetail();
+  current = await persisted((data) => data.expenses.find((row) => row.id === "a1").amount === 0);
+  assert.deepEqual(current.expenses.find((row) => row.id === "a1"), { ...before.expenses.find((row) => row.id === "a1"), amount: 0 });
+  await page.getByRole("button", { name: "撤销修改报销", exact: true }).click();
+  current = await persisted((data) => data.expenses.find((row) => row.id === "a1").amount === 100);
+  assert.deepEqual(current.expenses, before.expenses);
+  report.push({ scenario: "detail-add-edit-noop-blank-and-zero-then-undo", passed: true });
+
+  // 三笔原本共用同一张真实文件，选择其中两笔换新；逐笔检查原文件和关系可恢复。
+  const sharedIds = ["n1", "n2", "n0"], oldVoucher = "common-purchase";
+  const originalFile = await ctx.request.put("/api/doc", { multipart: { id: oldVoucher, kind: "expense", file: { name: "合成共用原凭证.png", mimeType: "image/png", buffer: receipt } } });
+  assert.equal(originalFile.status(), 200);
+  const oldFileName = (await originalFile.json()).fileName;
+  const common = { ...fixture, expenses: rows.map((row) => sharedIds.includes(row.id) ? { ...row, voucherId: oldVoucher, voucherFileName: oldFileName } : row) };
+  before = await load(common); await details();
+  await page.getByRole("checkbox", { name: "选择 新运费乙", exact: true }).check();
+  await editDetail("新材料甲");
+  const newPurchaseFile = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Zl1sAAAAASUVORK5CYII=", "base64");
+  await voucherInput.setInputFiles({ name: "换一张.png", mimeType: "image/png", buffer: newPurchaseFile });
+  current = await persisted((data) => data.expenses.find((row) => row.id === "n1").voucherId !== oldVoucher);
+  const changedRows = byIds(current, ["n1", "n2"]);
+  assert.ok(changedRows.every((row) => row.voucherId === changedRows[0].voucherId && row.voucherFileName === changedRows[0].voucherFileName));
+  unchanged(current, before, ["n0", "a1", "a2", "b1", "b2"]);
+  const readFile = async (id) => { const response = await ctx.request.get(`/api/doc?kind=expense&id=${id}`); assert.equal(response.status(), 200); return response.body(); };
+  assert.deepEqual(await readFile(oldVoucher), receipt);
+  assert.deepEqual(await readFile(changedRows[0].voucherId), newPurchaseFile);
+  await closeDetail(); await page.getByRole("button", { name: "撤销共用购买凭证", exact: true }).click();
+  current = await persisted((data) => sharedIds.every((id) => data.expenses.find((row) => row.id === id).voucherId === oldVoucher));
+  assert.deepEqual(current.expenses, before.expenses);
+  await page.goto("/files", { waitUntil: "networkidle" });
+  const sharedFileRow = page.getByRole("row").filter({ hasText: oldFileName });
+  assert.equal(await sharedFileRow.getByRole("button", { name: /删除|替换/ }).count(), 0);
+  await sharedFileRow.getByText("查看关联的 3 笔报销").click();
+  await sharedFileRow.getByRole("link", { name: "2026年 · 新运费乙" }).click();
+  await expenseEditor.getByRole("button", { name: "移除本笔关联", exact: true }).click();
+  assert.deepEqual((await ledger()).expenses, before.expenses, "仅操作草稿不会移除已保存的关联");
+  await saveDetail(); await closeDetail();
+  current = await persisted((data) => !data.expenses.find((row) => row.id === "n2").voucherId);
+  unchanged(current, before, ["n1", "n0", "a1", "a2", "b1", "b2"]);
+  assert.deepEqual(await readFile(oldVoucher), receipt);
+  await page.getByRole("button", { name: "撤销修改报销", exact: true }).click();
+  current = await persisted((data) => data.expenses.find((row) => row.id === "n2").voucherId === oldVoucher);
+  assert.deepEqual(current.expenses, before.expenses);
+  report.push({ scenario: "shared-purchase-replacement-and-unlink-undo-keep-original-file", passed: true });
+
+  // 从影像页用站内链接进入费用编辑，再按浏览器返回。迟到上传不能向已离开的编辑器提交。
+  await page.goto("/files", { waitUntil: "networkidle" });
+  const singleFileRow = page.getByRole("row").filter({ hasText: "合成购买凭证-a1.png" });
+  const detailLink = singleFileRow.getByRole("link", { name: "打开报销明细" });
+  const detailHref = await detailLink.getAttribute("href");
+  await detailLink.click();
+  await expenseEditor.waitFor();
+  const leaveGate = await holdDoc({ passthrough: true });
+  await voucherInput.setInputFiles({ name: "离开前的上传.png", mimeType: "image/png", buffer: receipt });
+  await leaveGate.requested;
+  await page.goBack();
+  await page.getByRole("heading", { name: "影像资料", exact: true }).waitFor();
+  const writesBeforeLeave = ledgerWrites;
+  leaveGate.release(); await leaveGate.remove();
+  await page.waitForLoadState("networkidle"); await page.waitForTimeout(800);
+  assert.equal(ledgerWrites, writesBeforeLeave);
+  assert.deepEqual((await ledger()).expenses, before.expenses);
+  report.push({ scenario: "leaving-detail-during-upload-cannot-commit-late-result", passed: true });
+
   before = await load(); await exposePull();
   await selectNames(["新材料甲", "新运费乙"]); await fillAccount({ paid: true });
   await modal().getByLabel("选择收款凭证", { exact: true }).setInputFiles({ name: "合成迟到回单.png", mimeType: "image/png", buffer: receipt });
@@ -434,15 +525,62 @@ try {
   await authOp("useBook", { id: baseBook }); await load();
   await selectNames(["新材料甲", "新运费乙"]); await fillAccount({ paid: true });
   await modal().getByLabel("选择收款凭证", { exact: true }).setInputFiles({ name: "合成切册回单.png", mimeType: "image/png", buffer: receipt });
-  held = await holdDoc(); await save(true); await held.requested;
+  held = await holdDoc({ afterServer: true }); await save(true); await held.requested;
   await page.getByLabel("当前台账", { exact: true }).first().selectOption(newBook, { force: true });
   await page.waitForFunction((id) => document.querySelector('select[aria-label="当前台账"]')?.value === id, newBook);
   const switched = await persisted((data) => !(data.expenses || []).length);
+  const lateAudit = (action) => page.waitForResponse((response) => {
+    const req = response.request();
+    return new URL(req.url()).pathname === "/api/audit" && req.method() === "POST" && req.postDataJSON().action === action;
+  });
+  const assertRejectedInNewBook = async (pending) => {
+    const audit = await pending;
+    assert.equal(audit.request().headers()["x-expected-book"], baseBook);
+    assert.equal(audit.status(), 412, "切册后迟到的操作记录必须留在原归属，不能写入当前台账");
+  };
+  const uploadAudit = lateAudit("上传影像");
   held.release(); await held.remove(); await page.waitForTimeout(350);
+  await assertRejectedInNewBook(uploadAudit);
   assert.deepEqual((await ledger()).expenses, switched.expenses, "切册后迟到结果不能把前册报销写入空册");
+
+  // 删除请求已经在 A 成功才切到 B。B 特意保留相同记录编号，迟到回调不得把它删除。
+  const attendanceId = "shared-fixture-row";
+  const entry = { id: attendanceId, year: 2026, month: 11, remark: "", fileName: "乙册保留.png" };
+  await put({ ...seed, expenses: [], attendanceDocs: [entry] });
   await page.goto("about:blank"); await authOp("useBook", { id: baseBook });
   assert.deepEqual((await ledger()).expenses, fixture.expenses, "旧册未完成的批次不得提前保存");
   report.push({ scenario: "late-upload-after-book-switch-does-not-cross-ledgers", passed: true });
+
+  const savedFile = await ctx.request.put("/api/doc", { multipart: { id: attendanceId, kind: "attendance", file: { name: "甲册删除.png", mimeType: "image/png", buffer: receipt } } });
+  assert.equal(savedFile.status(), 200);
+  const aName = (await savedFile.json()).fileName;
+  await put({ ...fixture, attendanceDocs: [{ ...entry, fileName: aName }] });
+  await page.goto("/files", { waitUntil: "networkidle" });
+  const removeGate = await holdDoc({ afterServer: true, method: "DELETE" });
+  await page.getByRole("row").filter({ hasText: aName }).getByRole("button", { name: "删除", exact: true }).click();
+  await removeGate.requested;
+  await page.getByLabel("当前台账", { exact: true }).first().selectOption(newBook);
+  await page.getByRole("row").filter({ hasText: entry.fileName }).waitFor();
+  const deleteAudit = lateAudit("删除影像");
+  removeGate.release(); await removeGate.remove();
+  await assertRejectedInNewBook(deleteAudit);
+  await page.waitForLoadState("networkidle"); await page.waitForTimeout(800);
+  assert.deepEqual((await ledger()).attendanceDocs, [entry]);
+  const bAudit = await ctx.request.get("/api/audit");
+  assert.equal(bAudit.status(), 200);
+  assert.ok((await bAudit.json()).entries.every((row) => !["删除影像", "上传影像"].includes(row.action)));
+  await page.goto("about:blank"); await put(fixture);
+  for (const address of [batchHref, detailHref]) {
+    assert.ok(address && new URL(address, baseURL).searchParams.get("sourceBook"));
+    await page.goto(address, { waitUntil: "networkidle" });
+    await page.getByText("这条影像链接属于其他台账，请从当前台账的影像资料重新打开。", { exact: true }).waitFor();
+    assert.equal(await modal().count(), 0);
+    assert.equal(await expenseEditor.count(), 0);
+  }
+  assert.deepEqual((await ledger()).expenses, fixture.expenses);
+  report.push({ scenario: "old-links-do-not-open-same-detail-or-batch-in-another-book", passed: true });
+  await page.goto("about:blank"); await authOp("useBook", { id: baseBook });
+  report.push({ scenario: "late-document-delete-keeps-new-book-entry-and-both-file-audits-bound", passed: true });
 
   await page.setViewportSize({ width: 1440, height: 1000 });
   before = await load();
@@ -552,10 +690,12 @@ try {
 
   assert.deepEqual(halfBatches, [], "任何提交都不得发送半批关系或收款状态");
   assert.deepEqual(routeFailures, [], "路由回调不能有未处理的上传异常");
-  assert.equal(docDeletes, 0, "解除/撤销不应删除旧凭证文件");
+  assert.equal(expenseDocDeletes, 0, "解除/撤销不应删除旧凭证文件");
+  assert.equal(otherDocDeletes, 1, "只应有跨册回归中明确执行的一次考勤附件删除");
   assert.deepEqual(errors, [], "浏览器运行时不能有未处理异常");
-  await writeFile(`${out}/result.json`, JSON.stringify({ scenarios: report, screenWidths: [1440, 375, 390], runtimeErrors: errors.length, halfBatches: halfBatches.length, docDeletes }, null, 2));
-  console.log(JSON.stringify({ scenarios: report, screenWidths: [1440, 375, 390], runtimeErrors: errors.length, halfBatches: halfBatches.length, docDeletes }, null, 2));
+  const results = { scenarios: report, screenWidths: [1440, 375, 390], runtimeErrors: errors.length, halfBatches: halfBatches.length, expenseDocDeletes, otherDocDeletes };
+  await writeFile(`${out}/result.json`, JSON.stringify(results, null, 2));
+  console.log(JSON.stringify(results, null, 2));
 } catch (error) {
   await page.screenshot({ path: `${out}/failure.png`, fullPage: true }).catch(() => {});
   await writeFile(`${out}/failure.txt`, [String(error.stack || error), routeFailures.length ? `路由回调异常：\n${routeFailures.join("\n")}` : ""].filter(Boolean).join("\n\n"));

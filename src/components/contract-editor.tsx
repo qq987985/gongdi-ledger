@@ -5,6 +5,7 @@
 import * as React from "react";
 import { Pencil, Plus, Trash2 } from "lucide-react";
 import { toast } from "sonner";
+import { captureBookRequest } from "~/lib/book-request";
 import { Button } from "~/components/ui/button";
 import { Input, Label } from "~/components/ui/input";
 import { Badge } from "~/components/ui/badge";
@@ -303,10 +304,15 @@ function DocPick({ label, fileName, disabled, onFile }: { label: string; fileNam
 
 async function attachNamed(id: string, kind: string, file: File | undefined, base: string, taken: string[]) {
   if (!file) return "";
+  const request = captureBookRequest();
   const pack = await prepareNamedFile(file, base, taken, "");
-  if (!pack) return "";
-  const saved = (await setDoc(id, kind, pack.file, { replace: pack.replace })) || pack.file.name;
+  if (!pack) throw new Error("已取消本次附件操作，明细尚未保存。");
+  const saved = (await setDoc(id, kind, pack.file, { replace: pack.replace, request })) || pack.file.name;
   return saved;
+}
+
+function showAttachmentError(error: unknown) {
+  toast.error(error instanceof Error ? error.message : "未完成附件操作，请核对后重试。");
 }
 
 function useTakenNames() {
@@ -427,7 +433,7 @@ function ReportBook({
         <Input value={no} onChange={(e) => setNo(e.target.value)} disabled={disabled} placeholder="期次" />
         <Input value={remark} onChange={(e) => setRemark(e.target.value)} disabled={disabled} placeholder="备注" />
         <DocPick label="报量单" fileName={file?.name} disabled={disabled} onFile={setFile} />
-        <Button size="sm" className="w-full" disabled={disabled || !amount} type="button" onClick={submit}>
+        <Button size="sm" className="w-full" disabled={disabled || !amount} type="button" onClick={() => void submit().catch(showAttachmentError)}>
           {editing ? "保存这笔报量的修改" : "记一笔报量"}
         </Button>
         {editing ? (
@@ -582,7 +588,7 @@ function InvoiceBook({
         <Input value={no} onChange={(e) => setNo(e.target.value)} disabled={disabled} placeholder="发票号" />
         <Input value={remark} onChange={(e) => setRemark(e.target.value)} disabled={disabled} placeholder="备注" />
         <DocPick label="电子发票" fileName={file?.name} disabled={disabled} onFile={setFile} />
-        <Button size="sm" className="w-full" disabled={disabled || !incl} type="button" onClick={submit}>
+        <Button size="sm" className="w-full" disabled={disabled || !incl} type="button" onClick={() => void submit().catch(showAttachmentError)}>
           {editing ? "保存这张发票的修改" : "记一张发票"}
         </Button>
         {editing ? (
@@ -707,7 +713,7 @@ function ReceiptBook({
         <Input value={no} onChange={(e) => setNo(e.target.value)} disabled={disabled} placeholder="银行回单号" />
         <Input value={remark} onChange={(e) => setRemark(e.target.value)} disabled={disabled} placeholder="备注" />
         <DocPick label="收款回单" fileName={file?.name} disabled={disabled} onFile={setFile} />
-        <Button size="sm" className="w-full" disabled={disabled || !amount} type="button" onClick={submit}>
+        <Button size="sm" className="w-full" disabled={disabled || !amount} type="button" onClick={() => void submit().catch(showAttachmentError)}>
           {editing ? "保存这笔收款的修改" : "记一笔收款"}
         </Button>
         {editing ? (
@@ -812,7 +818,10 @@ function EntryRows({
                 aria-label="删除"
                 onClick={async () => {
                   if (!confirm(`删除这笔${title}？`)) return;
-                  if (e.kind === "report" || e.kind === "invoice" || e.kind === "receipt") await removeDoc(e.id, e.kind);
+                  if (e.kind === "report" || e.kind === "invoice" || e.kind === "receipt") {
+                    try { await removeDoc(e.id, e.kind); }
+                    catch (error) { showAttachmentError(error); return; }
+                  }
                   onRemove([e.id]);
                 }}
               >
@@ -856,11 +865,14 @@ function ContractScanBox({ contract, onFileName }: { contract: ContractRecord; o
             toast.error("先填项目名称，扫描件按 项目名称-合同电子版 保存");
             return;
           }
+          const request = captureBookRequest();
           const pack = await prepareNamedFile(file, base, taken, contract.scanFileName);
           if (!pack) return;
-          const saved = (await setDoc(contract.id, "contract", pack.file, { replace: pack.replace })) || pack.file.name;
-          onFileName(saved);
-          toast.success(`已保存 ${saved}`);
+          try {
+            const saved = await setDoc(contract.id, "contract", pack.file, { replace: pack.replace, request });
+            onFileName(saved);
+            toast.success(`已保存 ${saved}`);
+          } catch (error) { showAttachmentError(error); }
         }}
       />
       {contract.scanFileName ? <div className="mt-2 truncate text-xs text-muted">{contract.scanFileName}</div> : null}

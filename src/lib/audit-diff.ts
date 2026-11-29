@@ -274,6 +274,7 @@ export const ENTRY_SPEC: readonly FieldSpec[] = [
 
 export const EXPENSE_SPEC: readonly FieldSpec[] = [
   { key: "name", label: "报销物品" },
+  { key: "voucherFileName", label: "购买凭证", fmt: fmtSensitive },
   { key: "qty", label: "数量", fmt: fmtNum },
   { key: "price", label: "单价", fmt: fmtMoney },
   { key: "amount", label: "金额", fmt: fmtMoney },

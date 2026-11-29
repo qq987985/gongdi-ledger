@@ -16,7 +16,8 @@ import { hasContent } from "~/lib/work";
 import { writeCenteredXlsx } from "~/lib/xlsx-center";
 import { persistOn } from "~/lib/paths.server";
 import { ledgerUnreadable, readLedger, appendAudit } from "~/lib/nas-fs.server";
-import { withTenant, type NeedSpec } from "~/lib/accounts.server";
+import { filePermissions } from "~/lib/export-permissions";
+import { withTenant, type Tenant } from "~/lib/accounts.server";
 import { logServer } from "~/lib/log.server";
 import { parseDateYmd, dateYear, nextYear } from "~/lib/dates";
 
@@ -161,23 +162,9 @@ async function xlsxFile(wb: any, filename: string) {
   });
 }
 
-/**
- * 每个导出除了 export.use，还需要「看得到这些数据」的权限。
- * 人员/整本/考勤/发放里含身份证、银行卡、工资，按 people.view 门控；
- * 合同、报销各自按模块门控（最小权限）。
- */
 /** 客户端历史上把导出页的「总台账」叫 ledger-export，而服务端只实现了 export：
  *  这里统一成别名，老页面缓存 / 老客户端也不会再 404。 */
 const KIND_ALIAS: Record<string, string> = { "ledger-export": "export" };
-
-const EXPORT_VIEW_PERM: Record<string, string> = {
-  "people-export": "people.view",
-  export: "people.view",
-  "attendance-export": "people.view",
-  "payment-export": "people.view",
-  "contract-export": "contracts.view",
-  "expense-export": "expenses.view",
-};
 
 export const Route = createFileRoute("/api/file/$kind")({
   server: {
@@ -188,14 +175,13 @@ export const Route = createFileRoute("/api/file/$kind")({
         // 客户端历史上把「总台账」这个 kind 叫 ledger-export，这里归一化，避免 404
         const kind = KIND_ALIAS[String(params.kind || "")] || params.kind;
         // 模板下载需导入权限；导出需导出权限 + 对应模块的查看权限（防止只给 export.use 就能导出身份证/银行卡）
-        const viewPerm = EXPORT_VIEW_PERM[kind];
-        const need: NeedSpec = kind.endsWith("-template") ? "import.use" : viewPerm ? ["export.use", viewPerm] : "export.use";
+        const need = filePermissions(kind);
         /**
          * 导出留痕（1.8.7）：以前导出没人记，连导两次操作记录条数一动不动（A 组报告第 37 项）。
          * 记「谁 / 什么时候 / 导出了哪份表」，与其它模块同格式（module + action + detail=文件名）。
          * 先出文件再记：记完才返回。审计写失败不影响用户拿到文件，但必须落日志。
          */
-        const auditExport = async (tenant: any, action: string, filename: string): Promise<void> => {
+        const auditExport = async (tenant: Tenant | undefined, action: string, filename: string): Promise<void> => {
           if (!tenant?.user) return;
           try {
             await appendAudit({
@@ -209,7 +195,7 @@ export const Route = createFileRoute("/api/file/$kind")({
             await logServer("error", "导出操作记录写入失败", { action, filename, error: String(err) });
           }
         };
-        const handle = async (tenant?: any): Promise<Response> => {
+        const handle = async (tenant?: Tenant): Promise<Response> => {
           const saveXlsx = async (wb: unknown, filename: string, action: string): Promise<Response> => {
             const resp = await xlsxFile(wb, filename);
             await auditExport(tenant, action, filename);
@@ -249,6 +235,7 @@ export const Route = createFileRoute("/api/file/$kind")({
             let months = range.scope === "all" ? monthsFromAttendance(attendance) : monthsOfRange(range);
             if (!months.length) months = Array.from({ length: 12 }, (_, i) => ({ year: range.year, month: i + 1 }));
             const skip = kind === "attendance-export";
+            const contractData = skip ? undefined : filterContractsExport(rec.contracts || [], rec.contractEntries || [], range);
             return saveXlsx(
               buildFullWorkbook({
                 year: range.year,
@@ -257,8 +244,10 @@ export const Route = createFileRoute("/api/file/$kind")({
                 attendance,
                 payments,
                 expenses,
-                insurancePolicies: rec.insurancePolicies || [],
-                insuranceMembers: rec.insuranceMembers || [],
+                insurancePolicies: skip ? [] : rec.insurancePolicies || [],
+                insuranceMembers: skip ? [] : rec.insuranceMembers || [],
+                contracts: contractData?.contracts,
+                contractEntries: contractData?.entries,
                 months,
                 skipPeople: skip,
                 skipPay: skip,
@@ -270,7 +259,7 @@ export const Route = createFileRoute("/api/file/$kind")({
           }
           return new Response("not found", { status: 404 });
         };
-        if (persistOn()) return withTenant(request, handle as any, need);
+        if (persistOn()) return withTenant(request, handle, need);
         return handle();
       },
     },

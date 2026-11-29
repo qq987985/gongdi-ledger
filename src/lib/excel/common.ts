@@ -9,6 +9,8 @@ export { numOr, numOrWarn, parseNum, parseNumber };
 
 export const { utils } = XLSX;
 
+export const isInsuranceSheet = (name: string) => /保险|参保|被保人|保单/.test(name);
+
 export const SKIP_SHEETS = new Set([
   "人员信息",
   "发放记录",
@@ -50,6 +52,11 @@ export function isTotalRow(name: unknown): boolean {
 // 上面 import 进来的名字已由本文件的 `export { … }` 转出去（保持既有导入路径不变）。
 
 export type Row = Record<string, string>;
+
+/** 兼容用户重命名为 Sheet1 的保险导出表。单凭“姓名”“备注”无法区分业务来源。 */
+export function hasPolicyColumns(row: Row): boolean {
+  return ["保单号", "保险期开始", "保险期结束", "保险公司", "组合保单号"].some((key) => Object.hasOwn(row, key));
+}
 
 /** 该列是否存在于表头（用于区分「老模板整列缺失」和「填了 0/留空」） */
 function hasCol(row: Row, keys: string[]): boolean {
@@ -129,11 +136,12 @@ export function readWb(buf: ArrayBuffer | Uint8Array): XLSX.WorkBook {
 }
 
 export function detectWorkbookYear(wb: XLSX.WorkBook, fallback: number): number {
-  for (const name of wb.SheetNames) {
+  const sheets = wb.SheetNames.filter((name) => !isInsuranceSheet(name));
+  for (const name of sheets) {
     const m = name.match(/(20\d{2})/);
     if (m) return Number(m[1]);
   }
-  for (const name of wb.SheetNames) {
+  for (const name of sheets) {
     const aoa = utils.sheet_to_json(wb.Sheets[name], { header: 1, defval: "", raw: false }) as unknown[][];
     // 单年度导出时 sheet 名不带年份，但首行标题带（「2025年3月考勤」「2025年度工资汇总表」）。
     // 只看每张表开头的标题行，避免把身份证有效期之类的日期当成工作簿年份。
@@ -343,6 +351,16 @@ export function mergeExpenses(existing: Expense[], incoming: Expense[]): MergeRe
 
 /* ───────────── 考勤导入：按 姓名+年+月 精确跳过冲突行 ───────────── */
 
+export function attendanceImportKey(row: { year: number; month: number; name: string }): string {
+  return `${row.year}/${row.month}/${nameKey(row.name)}`;
+}
+
+/** 只覆盖每一个实际导入的「年月＋姓名」组合，保留所有其他人的月份。 */
+export function replaceAttendanceRows<T extends { year: number; month: number; name: string }>(existing: T[], incoming: T[]): T[] {
+  const keys = new Set(incoming.map(attendanceImportKey));
+  return [...existing.filter((row) => !keys.has(attendanceImportKey(row))), ...incoming];
+}
+
 export interface AttendanceImportPlanRow<T> {
   row: T;
   year: number;
@@ -360,13 +378,15 @@ export function planAttendanceImport<T extends { year?: number; month?: number; 
   targetYear: number,
   targetMonth: number,
   keepMonths: boolean,
+  keepYears = true,
 ): AttendanceImportPlanRow<T>[] {
+  const existingKeys = new Set(existing.map(attendanceImportKey));
   return rows.map((row) => {
-    const year = row.year || targetYear;
+    const year = keepYears ? row.year || targetYear : targetYear;
     const month = keepMonths ? row.month || targetMonth : targetMonth;
     // 姓名比较两侧都过 nameKey（A-1）：Excel 导入的姓名已 trim，台账里的存量姓名可能带空格，
     // 不对上就会把同一个人的同一月当成「新行」再插一遍
-    const conflict = existing.some((a) => a.year === year && a.month === month && nameKey(a.name) === nameKey(row.name));
+    const conflict = existingKeys.has(attendanceImportKey({ year, month, name: row.name }));
     return { row, year, month, conflict };
   });
 }

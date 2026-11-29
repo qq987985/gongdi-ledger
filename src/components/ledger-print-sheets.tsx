@@ -21,7 +21,7 @@ import { MONTH_SHEET_COLS, PAYROLL_COLS, ROSTER_COLS, YEAR_MONTHS_COLS } from "~
 import { parseOtRule, wageLabel } from "~/lib/wage";
 import { money } from "~/lib/utils";
 import type { MonthSheetTable, MonthTotals } from "~/lib/attendance-month";
-import type { YearPersonRow } from "~/lib/attendance-summary";
+import { AMBIGUOUS_NAME_REMARK, type YearPersonRow } from "~/lib/attendance-summary";
 import type { Person } from "~/lib/types";
 
 /** 列宽百分比（colgroup 用）：不在 JSX 里写模板字符串，避免嵌套反引号 */
@@ -37,6 +37,7 @@ const CAPTION = `${TD} text-left font-semibold`;
 
 /** 本月月表的行：与屏幕月表同列同值（屏幕页脚那份 `calcRows`，页面映射后传进来） */
 export interface MonthSheetRow {
+  ambiguous?: boolean;
   name: string;
   team: string;
   days: number;
@@ -132,9 +133,9 @@ export function AttendanceMonthSheet({
                 <td className={MONTH_MONEY_TD}>{money(r.allowance)}</td>
                 <td className={MONTH_MONEY_TD}>{money(r.deduction)}</td>
                 <td className={TD}>{r.wageLabel}</td>
-                <td className={MONTH_MONEY_TD}>{money(r.ot)}</td>
-                <td className={MONTH_MONEY_TD}>{money(r.meal)}</td>
-                <td className={`${MONTH_MONEY_TD} font-medium`}>{money(r.pay)}</td>
+                <td className={MONTH_MONEY_TD}>{r.ambiguous ? "—" : money(r.ot)}</td>
+                <td className={MONTH_MONEY_TD}>{r.ambiguous ? "—" : money(r.meal)}</td>
+                <td className={`${MONTH_MONEY_TD} font-medium`}>{r.ambiguous ? "—" : money(r.pay)}</td>
                 <td className={`${TD} text-left`}>{r.remark || ""}</td>
               </tr>
             ))}
@@ -218,11 +219,11 @@ export function AttendanceMonthsYearSheet({
                 {t.rows.map((r, i) => (
                   <tr key={`${r.name}__${i}`}>
                     <td className={TD}>{i + 1}</td>
-                    <td className={TD}>{r.name}</td>
+                    <td className={TD}>{r.name}{r.ambiguous && `（${AMBIGUOUS_NAME_REMARK}）`}</td>
                     <td className={TD}>{r.team || "—"}</td>
                     <td className={TD}>{r.days}</td>
                     <td className={TD}>{r.otHours}</td>
-                    <td className={TD}>{money(r.pay)}</td>
+                    <td className={TD}>{r.ambiguous ? "—" : money(r.pay)}</td>
                   </tr>
                 ))}
               </tbody>
@@ -246,6 +247,7 @@ export function PayrollYearSheet({
   year,
   rows,
   peopleCount,
+  ambiguousCount,
   filledMonths,
   should,
   paid,
@@ -258,6 +260,7 @@ export function PayrollYearSheet({
   year: number;
   rows: YearPersonRow[];
   peopleCount: number;
+  ambiguousCount: number;
   filledMonths: number;
   /** 应发合计（summarizeYear.should，屏幕统计行） */
   should: number;
@@ -293,6 +296,7 @@ export function PayrollYearSheet({
             口径与屏幕「{year}年度工资汇总」一致：已发按实际收款人计入、含代发；待发放不计入已发。
             12 个月的应发明细在屏幕上是横向表，要按月看请用考勤页的「打印全年月表」。
           </div>
+          {ambiguousCount > 0 && <div className="mt-0.5 text-[11px]">{ambiguousCount} 组同名待核对。已发按姓名合计，应发和未发合计只含归属明确的记录。</div>}
           {offRows.count ? (
             <div className="mt-0.5 text-[11px]">
               另有 {offRows.count} 笔 ¥{money(offRows.amount)} 发给本年没有考勤记录的人（不列入下表）。
@@ -325,9 +329,9 @@ export function PayrollYearSheet({
                 <td className={TD}>{i + 1}</td>
                 <td className={TD}>{r.person.name}</td>
                 <td className={TD}>{r.person.team || "—"}</td>
-                <td className={TD}>{money(r.yearPayAmt)}</td>
+                <td className={TD}>{r.ambiguous ? "—" : money(r.yearPayAmt)}</td>
                 <td className={TD}>{money(r.paid)}</td>
-                <td className={TD}>{money(r.unpaid)}</td>
+                <td className={TD}>{r.ambiguous ? "—" : money(r.unpaid)}</td>
                 <td className={`${TD} text-left`}>{r.remark || ""}</td>
               </tr>
             ))}

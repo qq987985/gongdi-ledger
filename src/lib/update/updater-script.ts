@@ -71,63 +71,92 @@ async function waitReady(id,seconds,stableSeconds){
   return {ok:false,reason:"等了 "+seconds+" 秒仍未就绪（"+last+"）"};
 }
 (async()=>{
-  // 任务优先从环境变量拿（不依赖任何挂载）；兼容旧写法：读 data/.gondi-next.json
-  let job=null;
-  if(process.env.GONGDI_JOB){
-    try{job=JSON.parse(process.env.GONGDI_JOB)}catch(e){throw new Error("更新任务解析失败："+String((e&&e.message)||e))}
-  }
-  if(!job) job=JSON.parse(fs.readFileSync(nodePath.join(DATA_DIR,".gondi-next.json"),"utf8"));
-  if(!job||!job.create) throw new Error("更新任务为空（缺少容器配置）");
+  const job=JSON.parse(process.env.GONGDI_JOB||"null");
+  if(!job||!job.create||!job.proof||!Array.isArray(job.roots)) throw new Error("更新任务缺少数据挂载核对信息");
+  const proofPath=nodePath.join(DATA_DIR,".gondi-next.json");
+  const proof=JSON.stringify({proof:job.proof});
+  if(fs.readFileSync(proofPath,"utf8")!==proof) throw new Error("助手未读到原台账目录内的本次更新标记，原容器继续运行");
+  fs.mkdirSync(nodePath.join(DATA_DIR,"logs"),{recursive:true});
+  fs.appendFileSync(nodePath.join(DATA_DIR,"logs","update.log"),new Date().toISOString()+" 已核实助手能写入台账更新日志\\n");
   log("更新容器已启动：新镜像 "+String(job.create.Image||"")+"，待替换容器 "+String(job.oldId||"").slice(0,12));
   await new Promise(r=>setTimeout(r,2500));
-  const nextName=job.name+"-next";
-  try{await docker("DELETE","/containers/"+encodeURIComponent(nextName)+"?force=true")}catch(e){}
+  const nextName=job.name+"-next-"+job.proof;
   // 先用临时名把新容器创建出来：镜像/挂载/配置有问题会在这一步失败，
   // 此时老容器还活着、业务不中断（原实现先删老容器，创建一失败就直接没服务了）。
   const created=await docker("POST","/containers/create?name="+encodeURIComponent(nextName),job.create);
   log("新容器已创建 "+String(created.Id||"").slice(0,12)+"（临时名 "+nextName+"）");
-  // 2) 停老容器（先不删，留着回滚），把端口让出来
-  let oldStopped=false;
-  try{await docker("POST","/containers/"+job.oldId+"/stop?t=12");oldStopped=true;log("老容器已停止")}catch(e){log("停老容器失败（继续尝试启动新容器）："+String((e&&e.message)||e))}
-  // 3) 启动新容器；起不来就把老容器拉回来（回滚），保证业务不中断
+  // 在老容器仍服务时检查新容器实际挂载，并通过 Docker 从未启动的新容器读回本次标记。
+  try{
+    const old=await docker("GET","/containers/"+job.oldId+"/json");
+    const next=await docker("GET","/containers/"+created.Id+"/json");
+    function relevant(container){
+      if(!Array.isArray(container.Mounts)) throw new Error("Docker 没有返回实际挂载清单");
+      const long=(container.HostConfig&&container.HostConfig.Mounts)||[];
+      const inside=(a,b)=>a===b||b.startsWith(a.endsWith("/")?a:a+"/");
+      return container.Mounts.filter(m=>job.roots.some(root=>inside(root,m.Destination)||inside(m.Destination,root))).map(m=>{
+        const spec=long.find(s=>s.Target===m.Destination);
+        const subpath=spec&&spec.VolumeOptions&&spec.VolumeOptions.Subpath||"";
+        return JSON.stringify([m.Destination,m.Type,m.Type==="volume"?m.Name:m.Source,m.RW,m.Propagation||"",subpath]);
+      }).sort();
+    }
+    if(JSON.stringify(relevant(old))!==JSON.stringify(relevant(next))) throw new Error("新旧容器的台账或影像挂载不一致");
+    const archive=await docker("GET","/containers/"+created.Id+"/archive?path="+encodeURIComponent(proofPath));
+    if(typeof archive.raw!=="string"||!archive.raw.includes(proof)) throw new Error("新容器无法读到原台账中的本次更新标记");
+    log("已核实新容器接入原数据目录");
+  }catch(error){
+    try{await docker("DELETE","/containers/"+created.Id+"?force=true")}catch(e){}
+    throw new Error("挂载核对失败，原容器继续运行："+String((error&&error.message)||error));
+  }
+  // 停止请求的回执可能丢失。只有确认旧进程已经退出，才能让候选写同一份台账。
+  try{
+    await docker("POST","/containers/"+job.oldId+"/stop?t=12");
+  }catch(error){
+    const old=await docker("GET","/containers/"+job.oldId+"/json").catch(()=>null);
+    if(old?.State?.Status!=="exited" || old.State.Running!==false){
+      await docker("DELETE","/containers/"+created.Id).catch(()=>{});
+      throw new Error("无法确认原容器已停止，候选容器未启动："+String(error.message||error));
+    }
+  }
+  log("老容器已停止");
+  async function rename(id,name){
+    try{await docker("POST","/containers/"+id+"/rename?name="+encodeURIComponent(name))}
+    catch(error){
+      const actual=await docker("GET","/containers/"+id+"/json").catch(()=>null);
+      if(actual?.Name!=="/"+name) throw error;
+    }
+  }
   try{
     await docker("POST","/containers/"+created.Id+"/start");
     log("新容器已启动");
-  }catch(err){
-    try{await docker("DELETE","/containers/"+created.Id+"?force=true")}catch(e){}
-    if(oldStopped){try{await docker("POST","/containers/"+job.oldId+"/start")}catch(e){log("回滚启动老容器也失败了")}}
-    throw new Error("新容器启动失败，已回滚到原容器："+String((err&&err.message)||err));
+    const ready=await waitReady(created.Id,READY_SECONDS,STABLE_SECONDS);
+    if(!ready.ok) throw new Error("新容器未就绪："+ready.reason);
+    log("新容器已就绪："+ready.reason);
+    // 原容器保留到正式名字接管成功。如果改名失败，恢复原名后可直接重启旧容器。
+    await rename(job.oldId,job.name+"-previous-"+job.proof);
+    await rename(created.Id,job.name);
+  }catch(error){
+    const reason=String(error.message||error);
+    try{await docker("DELETE","/containers/"+created.Id+"?force=true")}
+    catch(removeError){throw new Error(reason+"；无法确认候选容器已移除，已保留原容器以免双写，请检查 Docker 状态："+String(removeError.message||removeError))}
+    try{
+      await rename(job.oldId,job.name);
+      await docker("POST","/containers/"+job.oldId+"/start");
+      log("已回滚：老容器 "+job.name+" 仍在运行");
+    }catch(rollbackError){throw new Error(reason+"；恢复原容器失败："+String(rollbackError.message||rollbackError))}
+    throw new Error(reason+"，已回滚到原容器");
   }
-  // 4) 就绪校验：确认新容器**确实在服务**，再动老容器与旧镜像。
-  //    没有这一步时「start 返回 200」就够删老容器 + 删旧镜像 + 记「更新成功」，
-  //    而「起来就退出（数据目录写不了 / 环境变量不对）」或「Running 但没在监听」这两种最常见的坏情况
-  //    会让用户看到「更新完成、页面打不开」且回不去 —— 老容器已经删了。
-  const ready=await waitReady(created.Id,READY_SECONDS,STABLE_SECONDS);
-  if(!ready.ok){
-    try{await docker("DELETE","/containers/"+created.Id+"?force=true")}catch(e){}
-    if(oldStopped){
-      try{await docker("POST","/containers/"+job.oldId+"/start");log("已回滚：老容器 "+job.name+" 仍在运行（数据没动）")}
-      catch(e){log("回滚启动老容器也失败了："+String((e&&e.message)||e))}
-    }
-    throw new Error("新容器未就绪（"+ready.reason+"），已回滚到原容器，本次更新未生效");
-  }
-  log("新容器已就绪："+ready.reason);
-  // 5) 新容器已经在服务：移除老容器，再让新容器接管正式名字
-  try{await docker("DELETE","/containers/"+job.oldId+"?force=true")}catch(e){}
-  await docker("POST","/containers/"+created.Id+"/rename?name="+encodeURIComponent(job.name));
   log("已接管名称 "+job.name);
-  // 6) 顺手清掉上一个版本的镜像：老容器已经删了，这份镜像再没人用，
-  //    留着只会让 NAS 每更新一次就多占几百 MB。删错了也不会影响新容器（层是共享的、按引用计数）。
+  // 新服务已经接管。清理只交给 Docker 删除已停止的旧容器及未被引用的镜像。
   try{
+    await docker("DELETE","/containers/"+job.oldId);
     const oldImage=job.oldImage||"";
     const newImage=(await docker("GET","/images/"+encodeURIComponent(job.create.Image)+"/json")).Id||"";
-    if(oldImage&&(!newImage||oldImage!==newImage)){
-      const r=await docker("DELETE","/images/"+encodeURIComponent(oldImage)+"?force=1&noprune=1");
-      const mb=Math.round(((r&&r.Size)||0)/1048576);
-      log("已清理旧镜像 "+(oldImage+"").slice(0,19)+(mb?"（约 "+mb+" MB）":""));
+    if(oldImage&&newImage&&oldImage!==newImage){
+      await docker("DELETE","/images/"+encodeURIComponent(oldImage)+"?noprune=1");
+      log("已清理旧镜像 "+(oldImage+"").slice(0,19));
     }
-  }catch(e){
-    log("清理旧镜像失败（不影响本次更新）: "+String((e&&e.message)||e));
+  }catch(error){
+    log("旧容器或镜像待清理："+String(error.message||error));
   }
   log("更新成功，已启动 "+job.name);
   try{fs.unlinkSync(nodePath.join(DATA_DIR,".gondi-next.json"))}catch(e){}

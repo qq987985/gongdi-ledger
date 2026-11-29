@@ -10,8 +10,7 @@
 import { dataDir } from "../paths.server";
 import { join } from "node:path";
 import { appendFile, mkdir, readFile } from "node:fs/promises";
-import { HELPER_NAME } from "./consts";
-import { dockerReq } from "./docker";
+import { dockerReq, inspectUpdateHelper, ownsUpdateHelper, selfContainer } from "./docker";
 
 let updateLogQueue: Promise<void> = Promise.resolve();
 
@@ -91,13 +90,14 @@ export async function readUpdateLog(): Promise<{ log: string; errorText: string;
  */
 async function helperReport(): Promise<string> {
   try {
-    const j = await dockerReq("GET", `/containers/${HELPER_NAME}/json`);
+    const j = await inspectUpdateHelper();
+    if (!j?.Id || !ownsUpdateHelper(j, String((await selfContainer())?.Name || "").replace(/^\//, ""))) return "";
     const st = (j?.State || {}) as { Running?: boolean; ExitCode?: number; StartedAt?: string; FinishedAt?: string };
     const when = (t?: string) => (t && !t.startsWith("0001") ? String(t).slice(11, 19) : "");
     const head = st.Running
       ? `更新容器：正在运行（${when(st.StartedAt)} 启动）`
       : `更新容器：已退出（exit ${st.ExitCode ?? "?"}${when(st.FinishedAt) ? `，${when(st.FinishedAt)}` : ""}）`;
-    const logs = await readContainerLogs(HELPER_NAME, 80);
+    const logs = await readContainerLogs(j.Id, 80);
     return `${head}\n${logs || "（更新容器没有任何输出）"}`;
   } catch {
     return ""; // 没挂 docker.sock / 还没跑过更新

@@ -33,6 +33,7 @@ import { LEDGER_SCHEMA_VERSION } from "./types";
 import type { Team } from "./types";
 import { mergeTeams, teamNameError } from "./teams";
 import { canApplyExpenseBatch } from "./expense-payout";
+import { expenseEditMatches, type ExpenseEditSession } from "./expense-rules";
 import { ledgerBookStorage } from "./book-request";
 
 /**
@@ -283,7 +284,7 @@ export interface AppActions {
   removeYear: (y: number) => void;
   addTeam: (name: string) => { ok: boolean; error?: string; team?: Team };
   importTeams: (teams: Team[]) => number;
-  upsertPerson: (p: Person) => void;
+  upsertPerson: (p: Person) => { ok: boolean; error?: string };
   /**
    * 人员改名（事务式）：姓名是考勤/发放的关联键，改名必须与这些记录一起改（F3 / A14）。
    * 同名冲突 / 空姓名时返回 `ok:false`，且**什么都不改**。
@@ -315,7 +316,10 @@ export interface AppActions {
   patchContractEntry: (id: string, patch: Partial<ContractEntry>) => void;
   removeContractEntries: (ids: string[]) => void;
   replaceContracts: (contracts: ContractRecord[], entries?: ContractEntry[]) => void;
-  upsertExpense: (row: Partial<Expense> & { name: string }) => void;
+  upsertExpense: (
+    row: Partial<Expense> & { name: string },
+    session?: ExpenseEditSession,
+  ) => Expense | false;
   /** 收款批次完整快照 CAS；一次更新整批，不改原明细金额。 */
   applyExpenseBatch: (before: Expense[], after: Expense[], groupId?: string) => boolean;
   removeExpenses: (ids: string[]) => void;
@@ -391,14 +395,13 @@ export const useApp = create<AppStore>()(
         const pid = nextP.id?.trim();
         const i = pid ? people.findIndex((x) => x.id === pid) : -1;
         if (i >= 0) {
-          // 改名是**跨实体事务**：考勤/发放/参保人/报销人都按姓名关联，只改 people 会让它们脱钩
+          // 改名是**跨实体事务**：考勤/发放/报销人都按姓名关联，只改 people 会让它们脱钩
           // （F3 / A14）。与 renamePerson 动作共用 lib/rename-person.ts，一处实现。
           const plan = planRenamePerson(
             {
               people,
               attendance: get().attendance,
               payments: get().payments,
-              insuranceMembers: get().insuranceMembers || [],
               expenses: get().expenses || [],
             },
             people[i].id,
@@ -407,8 +410,7 @@ export const useApp = create<AppStore>()(
           if (!plan.ok) {
             // 同名冲突（或姓名为空）：整笔保存都不落 —— 宁可什么都不改，
             // 也不能让考勤/发放挂在一个不存在的人名下
-            console.warn("[store] 改名被拒绝：", plan.error);
-            return;
+            return { ok: false, error: plan.error };
           }
           const next = people.slice();
           next[i] = { ...nextP, id: people[i].id, name: plan.newName };
@@ -416,7 +418,6 @@ export const useApp = create<AppStore>()(
             people: next,
             attendance: plan.attendance,
             payments: plan.payments,
-            insuranceMembers: plan.insuranceMembers,
             expenses: plan.expenses,
           });
           // B17：修改人员必须留下「改动前 → 改动后」（工资/班组/计薪方式/调薪历史条数…），
@@ -435,6 +436,7 @@ export const useApp = create<AppStore>()(
           set({ people: [...people, { ...nextP, id: pid || uid() }] });
           logOp("新增人员", nextP.name, "人员");
         }
+        return { ok: true };
       },
       renamePerson: (id, name) => {
         const plan = planRenamePerson(
@@ -442,7 +444,6 @@ export const useApp = create<AppStore>()(
             people: get().people,
             attendance: get().attendance,
             payments: get().payments,
-            insuranceMembers: get().insuranceMembers || [],
             expenses: get().expenses || [],
           },
           id,
@@ -454,7 +455,6 @@ export const useApp = create<AppStore>()(
             people: applyRenameToPeople(get().people, id, plan.newName),
             attendance: plan.attendance,
             payments: plan.payments,
-            insuranceMembers: plan.insuranceMembers,
             expenses: plan.expenses,
           });
           logOp("人员改名", renameLogDetail(plan), "人员");
@@ -666,20 +666,25 @@ export const useApp = create<AppStore>()(
         set({ contracts, contractEntries: nextEntries });
         logOp("导入/替换合同", `${contracts.length}份 / ${nextEntries.length}条明细`, "合同");
       },
-      upsertExpense: (row) => {
+      upsertExpense: (row, session) => {
         const list = get().expenses || [];
-        const i = list.findIndex((x) => x.id === row.id);
-        const next = {
-          ...row,
-          id: row.id || uid(),
+        if (session && (!row.id || !expenseEditMatches(list, row.id, session))) return false;
+        const current = list.find((item) => item.id === row.id);
+        const peers = new Set(session?.voucherPeers ?? []);
+        const detail = {
+          name: row.name, year: row.year, date: row.date, period: row.period, unit: row.unit, remark: row.remark,
           qty: numIn(row.qty, "报销.数量"),
           price: numIn(row.price, "报销.单价"),
           amount: numIn(row.amount, "报销.金额"),
-          status: (row.status === "已报销" ? "已报销" : "未报销") as Expense["status"],
           payMethod: row.payMethod || "现金",
           voucherId: row.voucherId || "",
           voucherFileName: row.voucherFileName || "",
           claimant: row.claimant || "",
+        };
+        // 普通费用编辑保留全部历史收款字段，包括原样空白的到账日期和登记日期。
+        const next: Expense = current ? { ...current, ...detail } : {
+          ...row, ...detail, id: row.id || uid(),
+          status: row.status === "已报销" ? "已报销" : "未报销",
           forWhom: row.forWhom || "",
           payBank: row.payBank || "",
           payCardNo: row.payCardNo || "",
@@ -695,17 +700,24 @@ export const useApp = create<AppStore>()(
             row.status === "已报销"
               ? row.reimbursedAt || row.payoutDate || localToday()
               : "",
-        } as Expense;
-        if (i >= 0) {
-          const copy = list.slice();
-          copy[i] = next;
-          set({ expenses: copy });
-          // B17：报销金额/数量/单价/状态/报销人的改动留下前后值
-          logOp("修改报销", diffDetail(next.name, expenseChanges(list[i], next)), "报销");
-        } else {
-          set({ expenses: [...list, next] });
-          logOp("新增报销", next.name, "报销");
-        }
+        };
+        // 重复点保存沿用上一条可撤销操作，不制造一个毫无变化的“修改报销”。
+        if (current && !peers.size && (Object.keys(detail) as (keyof typeof detail)[]).every((key) => current[key] === next[key])) return current;
+        const peerChanges: { before: Expense; after: Expense }[] = [];
+        const collection = list.map((item) => {
+          if (item === current) return next;
+          if (!peers.has(item)) return item;
+          const linked = { ...item, voucherId: next.voucherId, voucherFileName: next.voucherFileName };
+          peerChanges.push({ before: item, after: linked });
+          return linked;
+        });
+        if (!current) collection.push(next);
+        set({ expenses: collection });
+        const summary = peers.size ? `${next.name}（${peers.size + 1} 笔共用购买凭证）` : next.name;
+        const changes = batchChanges(peerChanges, expenseChanges, (item) => item.name);
+        if (current) logOp("修改报销", diffDetail(summary, [...expenseChanges(current, next), ...changes]), "报销");
+        else logOp("新增报销", diffDetail(summary, changes), "报销");
+        return next;
       },
       applyExpenseBatch: (before, after, groupId) => {
         const list = get().expenses || [];

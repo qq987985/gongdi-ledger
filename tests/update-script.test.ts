@@ -93,7 +93,7 @@ test("更新脚本：先创建新容器，再停/删老容器（配置有问题�
 
 test("更新脚本：老容器要等新容器「启动成功」之后才删除（失败可回滚）", () => {
   const startNext = UPDATER_SCRIPT.indexOf('created.Id+"/start"');
-  const removeOld = UPDATER_SCRIPT.indexOf('job.oldId+"?force=true"');
+  const removeOld = UPDATER_SCRIPT.indexOf('docker("DELETE","/containers/"+job.oldId)');
   assert.equal(startNext > 0, true, "必须启动新容器");
   assert.equal(removeOld > startNext, true, "删除老容器必须排在新容器启动之后，否则起不来就没得回滚");
 });
@@ -113,7 +113,7 @@ test("更新脚本：新容器启动失败时把老容器拉回来（回滚）�
 test("更新脚本：start 之后必须做就绪校验，通过了才删老容器与旧镜像（B4）", () => {
   const startNext = UPDATER_SCRIPT.indexOf('created.Id+"/start"');
   const ready = UPDATER_SCRIPT.indexOf("waitReady(created.Id");
-  const removeOld = UPDATER_SCRIPT.indexOf('job.oldId+"?force=true"');
+  const removeOld = UPDATER_SCRIPT.indexOf('docker("DELETE","/containers/"+job.oldId)');
   const delImg = UPDATER_SCRIPT.indexOf('/images/"+encodeURIComponent(oldImage)');
   assert.equal(ready > startNext, true, "就绪校验必须排在新容器启动之后");
   assert.equal(removeOld > ready, true, "删老容器必须晚于就绪校验（否则新容器没起来就回不去了）");
@@ -137,12 +137,11 @@ test("更新脚本：就绪校验要认「已退出 / 反复重启 / 健康检�
 
 test("更新脚本：就绪校验不通过要回滚，并在日志里说清「老容器还在」（B4）", () => {
   const ready = UPDATER_SCRIPT.indexOf("waitReady(created.Id");
-  const block = UPDATER_SCRIPT.slice(ready, ready + 900);
-  assert.match(block, /!ready\.ok/, "必须有就绪失败的独立分支");
-  assert.match(block, /DELETE.*created\.Id.*force=true/, "失败先把新容器删掉");
-  assert.match(block, /job\.oldId\+"\/start"/, "再把老容器拉回来");
-  assert.match(block, /老容器 .* 仍在运行/, "日志要留下「老容器还在」这句话，用户才知道服务没断");
-  assert.match(block, /throw new Error\("新容器未就绪/, "要把原因抛出去（→ update.log + .gondi-update-error.txt）");
+  const block = UPDATER_SCRIPT.slice(ready, UPDATER_SCRIPT.indexOf('log("已接管名称'));
+  assert.match(block, /if\(!ready\.ok\) throw new Error\("新容器未就绪/);
+  assert.ok(block.indexOf('created.Id+"?force=true"') > block.indexOf("!ready.ok"));
+  assert.ok(block.indexOf('job.oldId+"/start"') > block.indexOf('created.Id+"?force=true"'));
+  assert.match(block, /老容器 .* 仍在运行/);
 });
 
 test("应用侧探针要晚于脚本自身的 2500ms 等待，否则探针等于白等（B4）", async () => {
@@ -157,11 +156,11 @@ test("应用侧探针要晚于脚本自身的 2500ms 等待，否则探针等于
   assert.match(src, /setTimeout\(r, HELPER_PROBE_MS\)/, "探针要用具名常量，别写魔法数字");
 });
 
-test("更新脚本：新容器先用临时名创建，老容器删掉后再改名接管", () => {
-  assert.match(UPDATER_SCRIPT, /job\.name\+"-next"/, "先按临时名创建，避开名字占用");
-  const rename = UPDATER_SCRIPT.indexOf("/rename?name=");
-  const removeOld = UPDATER_SCRIPT.indexOf('job.oldId+"?force=true"');
-  assert.equal(rename > removeOld, true, "改名必须在老容器移除之后（否则名字还被占用）");
+test("更新脚本：候选名属于本次更新，接管正式名后才删除原容器", () => {
+  assert.match(UPDATER_SCRIPT, /job\.name\+"-next-"\+job\.proof/);
+  const rename = UPDATER_SCRIPT.indexOf("await rename(created.Id,job.name)");
+  const removeOld = UPDATER_SCRIPT.indexOf('docker("DELETE","/containers/"+job.oldId)');
+  assert.ok(rename > 0 && removeOld > rename);
 });
 
 test("更新脚本：失败时写错误文件并追加 update.log", () => {
@@ -313,7 +312,7 @@ test("更新脚本：换新容器成功后顺手删掉上一个版本的镜像�
   assert.equal(delImg > rename, true, "删旧镜像必须在改名接管之后（新容器已经在跑）");
   assert.match(UPDATER_SCRIPT, /oldImage!==newImage/, "必须是「旧镜像 ≠ 新镜像」才删，否则会把正在用的镜像删掉");
   assert.match(UPDATER_SCRIPT, /已清理旧镜像/);
-  assert.match(UPDATER_SCRIPT, /清理旧镜像失败（不影响本次更新）/, "删镜像失败不能影响更新结果");
+  assert.match(UPDATER_SCRIPT, /旧容器或镜像待清理/, "删镜像失败不能影响更新结果");
 });
 
 test("更新脚本：下一个容器要带上老镜像 ID（否则不知道删哪份）", async () => {
@@ -395,17 +394,18 @@ test("更新任务文件必须写在 DATA_DIR 下（容器内挂载点不一定�
   assert.doesNotMatch(src, /gongdi-updater\.cjs"\), UPDATER_SCRIPT/, "脚本早已改 Cmd 内联，不应再生成 .cjs 文件");
 });
 
-test("更新容器的数据挂载按容器内路径识别，不猜宿主路径", async () => {
+test("更新容器使用已核实的挂载计划", async () => {
   const src = await readFile(fileURLToPath(new URL("../src/lib/update/apply.ts", import.meta.url)), "utf8");
-  assert.doesNotMatch(src, /vol1\/1000\/docker/, "以前写死飞牛路径做兜底，换目录就挂错；找不到挂载应只记警告");
-  assert.match(src, /containerPathOf\(b\) === dataPath/, "按「容器内路径 === DATA_DIR」识别数据挂载");
+  assert.doesNotMatch(src, /vol1\/1000\/docker/, "以前写死飞牛路径做兜底，换目录就挂错；找不到挂载应中止");
+  assert.match(src, /planUpdateMounts\(me, dataPath\)/);
+  assert.match(src, /HostConfig: \{ Mounts: helperMounts/);
 });
 
 test("更新容器：启动两秒后要检查它是否已经退出（否则只剩一句「已受理」）", async () => {
   const src = await readFile(fileURLToPath(new URL("../src/lib/update/apply.ts", import.meta.url)), "utf8");
   assert.match(src, /State\?\.Running === false/);
   assert.match(src, /更新容器启动后立即退出/);
-  assert.match(src, /本次更新没有执行，容器与台账都没动/);
+  assert.match(src, /请查看更新日志确认进度与原因/);
 });
 
 test("查看更新日志：要带上更新容器自己的日志与状态", async () => {
@@ -422,10 +422,11 @@ test("usedImageIdsOf：正在跑的容器算占用；已退出的更新容器不
   const list = [
     { ImageID: "sha256:app", State: "running", Names: ["/attendance-app"] },
     { ImageID: "sha256:db", State: "exited", Names: ["/postgres"] },
-    { ImageID: "sha256:new", State: "exited", Names: [helper] },
+    { Id: "verified", ImageID: "sha256:new", State: "exited", Names: [helper] },
+    { Id: "foreign", ImageID: "sha256:other", State: "exited", Names: [helper] },
     { ImageID: "sha256:old", State: "running", Names: [helper] },
   ];
-  const used = usedImageIdsOf(list);
-  assert.deepEqual(used, ["sha256:app", "sha256:db", "sha256:old"]);
+  const used = usedImageIdsOf(list, "verified");
+  assert.deepEqual(used, ["sha256:app", "sha256:db", "sha256:other", "sha256:old"]);
   assert.equal(used.includes("sha256:new"), false, "已退出的更新容器不占镜像（否则旧镜像永远删不掉）");
 });

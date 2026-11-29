@@ -11,8 +11,10 @@ import {
   receiptWorkerBase,
   attendanceBase,
 } from "~/components/doc-actions";
-import { attendanceDocBelong, insuranceContractFiles } from "~/lib/file-list";
+import { attendanceDocBelong, insuranceContractFiles, type PolicyFileOwner } from "~/lib/file-list";
 import { useApp } from "~/lib/store";
+import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { currentBookOwnerKey } from "~/lib/book-request";
 
 function safeBase(s: string) {
   return (s || "").replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, "").trim() || "未命名";
@@ -21,6 +23,9 @@ function safeBase(s: string) {
 function FilesPage() {
   // 只读账号：影像资料页只留查看/下载/复制，替换与删除按钮隐藏（1.8.7）
   const canEditFile = useCanSave("files.edit");
+  const canViewInsurance = useCan("insurance.view");
+  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
+  const sourceBook = identity === null ? undefined : currentBookOwnerKey();
   const canViewExpense = useCan("expenses.view");
   const {
     year,
@@ -33,8 +38,6 @@ function FilesPage() {
     removeAttendanceDocs,
     patchContractEntry,
     upsertContract,
-    upsertExpense,
-    upsertPolicy,
   } = useApp();
   const [kind, setKind] = React.useState("all");
   const [scope, setScope] = React.useState("year");
@@ -45,7 +48,6 @@ function FilesPage() {
     ...(contracts || []).map((c: any) => c.scanFileName),
     ...(expenses || []).map((e: any) => e.voucherFileName),
     ...(expenses || []).map((e: any) => e.payoutFileName),
-    ...insuranceContractFiles(insurancePolicies).map((c) => c.fileName),
   ].filter(Boolean);
   const filtered = React.useMemo(() => {
     const out: any[] = [];
@@ -101,14 +103,19 @@ function FilesPage() {
         source: "scan",
       });
     }
-    const seenV = new Set<string>();
+    const voucherRows = new Map<string, { id: string; name: string; year?: number }[]>();
     for (const e of expenses || []) {
-      if (!e.voucherFileName || !e.voucherId) continue;
+      if (!e.voucherFileName) continue;
       if (scope === "year" && e.year !== year) continue;
-      if (seenV.has(e.voucherId)) continue;
-      seenV.add(e.voucherId);
+      const voucherId = e.voucherId || e.id;
+      const item = { id: e.id, name: e.name, year: e.year };
+      const existing = voucherRows.get(voucherId);
+      if (existing) { existing.push(item); continue; }
+      const linkedRows = [item];
+      voucherRows.set(voucherId, linkedRows);
       out.push({
-        id: e.voucherId,
+        id: voucherId,
+        linkedRows,
         kind: "expense",
         fileName: e.voucherFileName,
         belong: `${e.year} ${e.name}`,
@@ -136,24 +143,18 @@ function FilesPage() {
         source: "payout",
       });
     }
-    // 保险合同（保单里上传的合同文件）：1.8.8 D2 之前这里根本没收集，导致「看不到也筛不出」
-    const insYear = (d: string) => Number((d || "").slice(0, 4)) || 0;
-    for (const c of insuranceContractFiles(insurancePolicies)) {
-      if (scope === "year" && insYear(c.periodStart) && insYear(c.periodStart) !== year) continue;
-      out.push({
-        id: c.id,
-        kind: "insurance",
-        fileName: c.fileName,
-        belong: [c.policyNo, c.name].filter(Boolean).join(" ") || "保险合同",
-        extra: [c.periodStart && c.periodEnd ? `保险期 ${c.periodStart} ~ ${c.periodEnd}` : "", "保险合同"]
-          .filter(Boolean)
-          .join(" · "),
-        suggest: `${safeBase(c.policyNo || c.name)}-保险合同`,
-        source: "insurance",
-      });
+    if (canViewInsurance && sourceBook) {
+      for (const file of insuranceContractFiles(insurancePolicies, scope === "year" ? year : undefined)) {
+        const periods = new Set(file.owners.filter((p) => p.periodStart && p.periodEnd).map((p) => `${p.periodStart} ~ ${p.periodEnd}`));
+        out.push({
+          ...file, kind: "insurance", source: "insurance",
+          belong: file.owners.map((p) => [p.policyNo, p.name].filter(Boolean).join(" ") || "未命名保单").join("、"),
+          extra: Array.from(periods).join("、"),
+        });
+      }
     }
     return out;
-  }, [attendanceDocs, contractEntries, contracts, expenses, insurancePolicies, year, scope]).filter((r) => {
+  }, [attendanceDocs, contractEntries, contracts, expenses, insurancePolicies, canViewInsurance, sourceBook, year, scope]).filter((r) => {
     if (kind !== "all" && r.kind !== kind) return false;
     if (!q.trim()) return true;
     const s = q.trim();
@@ -165,7 +166,7 @@ function FilesPage() {
         <header>
           <h1 className="font-display text-2xl font-semibold">影像资料</h1>
           <p className="mt-1 text-sm text-muted">
-            可查看、下载各类影像。报销打款凭证在对应的收款批次中更换或解除关联。
+            可查看、下载各类影像。购买凭证可打开报销明细办理，收款回单可打开对应批次办理。
           </p>
         </header>
         <div className="flex flex-wrap items-end gap-2 rounded-xl border border-line bg-surface p-4">
@@ -178,7 +179,7 @@ function FilesPage() {
               <option value="invoice">电子发票</option>
               <option value="receipt">收款回单</option>
               <option value="contract">合同扫描件</option>
-              <option value="insurance">保险合同</option>
+              {canViewInsurance ? <option value="insurance">保险合同</option> : null}
               <option value="expense">报销凭证</option>
               <option value="payout">报销打款</option>
             </select>
@@ -196,7 +197,7 @@ function FilesPage() {
           </label>
         </div>
         <p className="text-sm text-muted">共 {filtered.length} 份</p>
-        <div className="overflow-x-auto rounded-xl border border-line bg-surface">
+        <div className="relative overflow-x-auto rounded-xl border border-line bg-surface">
           <table className="fit-table min-w-[48rem] text-left text-sm">
             <thead className="border-b border-line text-xs text-muted">
               <tr>
@@ -211,7 +212,7 @@ function FilesPage() {
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-sm text-muted">
-                    还没有影像资料。到「月度考勤」传考勤影像、合同里传报量单/发票/收款回单/扫描件、保单里传保险合同、报销单里传凭证。
+                    还没有影像资料。到「月度考勤」传考勤影像、合同里传报量单/发票/收款回单/扫描件{canViewInsurance ? "、保单里传保险合同" : ""}、报销单里传凭证。
                   </td>
                 </tr>
               ) : null}
@@ -222,10 +223,28 @@ function FilesPage() {
                   <td className="p-3 font-medium">{r.fileName}</td>
                   <td className="p-3 text-muted">{r.extra || "—"}</td>
                   <td className="p-3">
-                    {r.source === "payout" ? (
+                    {r.source === "expense" ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <DocActions id={r.id} kind="expense" fileName={r.fileName} readOnly />
+                        {canViewExpense && sourceBook ? r.linkedRows.length === 1
+                          ? <Link to="/expenses" search={{ expenseId: r.linkedRows[0].id, sourceBook }} className="text-xs text-accent underline underline-offset-2">打开报销明细</Link>
+                          : <details className="text-xs"><summary className="cursor-pointer text-accent">查看关联的 {r.linkedRows.length} 笔报销</summary>
+                              {r.linkedRows.map((row: { id: string; name: string; year?: number }) =>
+                                <Link key={row.id} to="/expenses" search={{ expenseId: row.id, sourceBook }} className="block py-1 text-accent underline underline-offset-2">{row.year ? `${row.year}年 · ` : ""}{row.name}</Link>)}
+                            </details> : null}
+                      </div>
+                    ) : r.source === "payout" ? (
                       <div className="flex flex-wrap items-center gap-2">
                         <DocActions id={r.id} kind="payout" fileName={r.fileName} readOnly allowCopy={false} />
-                        {canViewExpense ? <Link to="/expenses" search={{ payoutBatch: r.id }} className="text-xs text-accent underline underline-offset-2">打开收款批次</Link> : null}
+                        {canViewExpense && sourceBook ? <Link to="/expenses" search={{ payoutBatch: r.id, sourceBook }} className="text-xs text-accent underline underline-offset-2">打开收款批次</Link> : null}
+                      </div>
+                    ) : r.source === "insurance" ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <DocActions id={r.id} kind="insurance" fileName={r.fileName} readOnly allowCopy={false} />
+                        {r.owners.map((p: PolicyFileOwner) =>
+                          <Link key={p.id} to="/insurance" search={{ policyId: p.id, policyBook: sourceBook }} className="text-xs text-accent underline underline-offset-2">
+                            {r.owners.length === 1 ? "打开所属保单" : `打开保单 ${p.policyNo || p.name || p.id}`}
+                          </Link>)}
                       </div>
                     ) : <DocActions
                       id={r.id}
@@ -239,19 +258,6 @@ function FilesPage() {
                         else if (r.source === "scan") {
                           const c = contracts.find((x: any) => x.id === r.id);
                           if (c) upsertContract({ ...c, scanFileName: name });
-                        } else if (r.source === "expense") {
-                          for (const e of expenses || []) {
-                            if (e.voucherId === r.id) upsertExpense({ ...e, voucherFileName: name });
-                          }
-                        } else if (r.source === "insurance") {
-                          // 保险合同：替换的是这张保单 contracts 里的那一份（同一份文件 id 不变）
-                          for (const p of insurancePolicies || []) {
-                            if (!(p.contracts || []).some((c: any) => c.id === r.id)) continue;
-                            upsertPolicy({
-                              ...p,
-                              contracts: (p.contracts || []).map((c: any) => (c.id === r.id ? { ...c, fileName: name } : c)),
-                            });
-                          }
                         } else patchContractEntry(r.id, { fileName: name });
                       }}
                       onDeleted={() => {
@@ -259,15 +265,6 @@ function FilesPage() {
                         else if (r.source === "scan") {
                           const c = contracts.find((x: any) => x.id === r.id);
                           if (c) upsertContract({ ...c, scanFileName: "" });
-                        } else if (r.source === "expense") {
-                          for (const e of expenses || []) {
-                            if (e.voucherId === r.id) upsertExpense({ ...e, voucherFileName: "", voucherId: "" });
-                          }
-                        } else if (r.source === "insurance") {
-                          for (const p of insurancePolicies || []) {
-                            if (!(p.contracts || []).some((c: any) => c.id === r.id)) continue;
-                            upsertPolicy({ ...p, contracts: (p.contracts || []).filter((c: any) => c.id !== r.id) });
-                          }
                         } else patchContractEntry(r.id, { fileName: "" });
                       }}
                     />}

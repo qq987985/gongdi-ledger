@@ -5,8 +5,31 @@
  * 统计模块同时用到，留在组件里会让 lib 层的统计去 import 组件（依赖方向反了）。
  * `expense-bits.tsx` 继续 re-export 这两个名字，现有调用方零改动。
  */
+import type { Expense } from "./types";
 
 export const PAY_METHODS = ["现金", "转账", "微信", "支付宝", "对公", "其他"];
+
+export interface ExpenseEditSession {
+  expected: Expense | null;
+  voucherPeers: readonly Expense[];
+}
+
+/** 一次费用编辑可关联数笔购买凭证。涉及的各行都须还是打开时的版本。 */
+export function expenseEditMatches(list: readonly Expense[], id: string, session: ExpenseEditSession): boolean {
+  const originals = new Map(session.voucherPeers.map((row) => [row.id, row]));
+  if (originals.size !== session.voucherPeers.length || originals.has(id)) return false;
+  if (session.expected) {
+    if (session.expected.id !== id) return false;
+    originals.set(id, session.expected);
+  }
+  const matched = new Set<string>();
+  for (const item of list) {
+    if (item.id !== id && !originals.has(item.id)) continue;
+    if (matched.has(item.id) || originals.get(item.id) !== item) return false;
+    matched.add(item.id);
+  }
+  return matched.size === originals.size;
+}
 
 /** 非现金支付方式才需要票据/打款凭证 */
 export function needsVoucher(method: string) {

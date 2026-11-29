@@ -1,11 +1,12 @@
 import * as React from "react";
 import { createFileRoute } from "@tanstack/react-router";
 import { Need } from "~/components/can";
+import { ExportLink } from "~/components/export-link";
 import { YmPick } from "~/components/ym-pick";
 import { useApp } from "~/lib/store";
 import { derivedYears } from "~/lib/dates";
 
-function exportHref(kind: string, scope: string, year: number, fromY: number, fromM: number, toY: number, toM: number) {
+function exportQuery(scope: string, year: number, fromY: number, fromM: number, toY: number, toM: number) {
   const p = new URLSearchParams();
   p.set("scope", scope);
   if (scope === "year") p.set("year", String(year));
@@ -15,12 +16,11 @@ function exportHref(kind: string, scope: string, year: number, fromY: number, fr
     p.set("toY", String(toY));
     p.set("toM", String(toM));
   }
-  const q = p.toString();
-  return `/api/file/${kind}${q ? `?${q}` : ""}`;
+  return `?${p}`;
 }
 
 const EXPORT_ITEMS = [
-  { kind: "export", title: "总台账", desc: "人员、各月考勤、发放、报销合在一本。" },
+  { kind: "export", title: "总台账", desc: "人员、班组、考勤、发放、报销、合同与保险合在一本。" },
   { kind: "attendance-export", title: "考勤表", desc: "按月列出出勤、加班、补助、扣款、餐补。" },
   { kind: "payment-export", title: "发放记录", desc: "实际收款人、金额、日期、发放方、收款人。" },
   { kind: "expense-export", title: "报销单", desc: "项目、金额、支付方式、报销人、打款账户。" },
@@ -48,16 +48,8 @@ function ExportPage() {
           ? `${fromY}年${fromM}月`
           : `${fromY}年${fromM}月至${toY}年${toM}月`;
   const rangeSwapped = fromY * 12 + fromM > toY * 12 + toM;
-  const href = (kind: string) =>
-    exportHref(
-      kind,
-      scope,
-      year,
-      rangeSwapped ? Math.min(fromY * 12 + fromM, toY * 12 + toM) === fromY * 12 + fromM ? fromY : toY : fromY,
-      rangeSwapped ? Math.min(fromY * 12 + fromM, toY * 12 + toM) === fromY * 12 + fromM ? fromM : toM : fromM,
-      rangeSwapped ? Math.max(fromY * 12 + fromM, toY * 12 + toM) === fromY * 12 + fromM ? fromY : toY : toY,
-      rangeSwapped ? Math.max(fromY * 12 + fromM, toY * 12 + toM) === fromY * 12 + fromM ? fromM : toM : toM,
-    );
+  const query = exportQuery(scope, year, rangeSwapped ? toY : fromY, rangeSwapped ? toM : fromM,
+    rangeSwapped ? fromY : toY, rangeSwapped ? fromM : toM);
   const outline =
     "btn inline-flex cursor-pointer items-center rounded-sm border border-line bg-surface text-xs hover:bg-accent-soft";
   return (
@@ -119,9 +111,9 @@ function ExportPage() {
                 <h3 className="font-semibold">{it.title}</h3>
                 <p className="mt-1 text-sm text-muted">{it.desc}</p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <a className={outline} href={href(it.kind)}>
+                  <ExportLink className={outline} kind={it.kind} query={query}>
                     导出
-                  </a>
+                  </ExportLink>
                 </div>
               </div>
             ))}

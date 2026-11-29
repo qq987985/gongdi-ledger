@@ -15,14 +15,16 @@ import { AttendanceImport, TplLink } from "~/components/excel-import";
 import { DocActions, prepareNamedFile, setDoc, attendanceBase } from "~/components/doc-actions";
 import { useApp } from "~/lib/store";
 import { derivedYears, monthStatus, nextYear } from "~/lib/dates";
-import { fallbackPayYear, summarizeYear } from "~/lib/attendance-summary";
+import { AMBIGUOUS_NAME_REMARK, fallbackPayYear, indexPeopleByName, summarizeYear } from "~/lib/attendance-summary";
 // B-12②（1.8.14）：负出勤天数的判定与文案唯一实现 —— 页面只负责显示与拦截
 import { canSaveMonthDays, negativeDayRows, negativeDaysNotice } from "~/lib/attendance-input";
-import { monthPay, parseOtRule, wageLabel, getWageAt, round2 } from "~/lib/wage";
+import { monthPay, parseOtRule, wageLabel, getWageAt } from "~/lib/wage";
 // 月表合计与「年度汇总 → 分月表」的唯一实现（屏幕页脚与打印表尾共用，见文件头）
 import { monthPrintTables, monthTotals, monthTeamTables } from "~/lib/attendance-month";
 import { ALL_BUCKETS, groupBuckets } from "~/lib/buckets";
 import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { nameKey } from "~/lib/receiver";
+import { captureBookRequest } from "~/lib/book-request";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { confirmLeaveUnsaved } from "~/lib/unsaved";
@@ -170,7 +172,7 @@ function YearOverview({
   // 年度汇总与总览 KPI 走同一个纯函数（lib/attendance-summary.ts）：应发/已发/未发、
   // 「有内容」判定（含纯备注行）、无日期旧发放的归属年份都只有一套口径。
   const fallbackYear = fallbackPayYear(store);
-  const { rows, filledMonths, offRowsPaid, paid, proxyAmt, proxyCount, pendingAmt, should } = React.useMemo(
+  const { rows, filledMonths, offRowsPaid, paid, proxyAmt, proxyCount, pendingAmt, should, unpaid: unpaidTotal, ambiguousCount } = React.useMemo(
     () => summarizeYear({ people, attendance, payments, year, fallbackYear }),
     [people, attendance, payments, year, fallbackYear],
   );
@@ -184,9 +186,6 @@ function YearOverview({
   // 打印件渲染在 .no-print 包裹**之外**，屏幕上隐藏（.print-only）；打印是只读操作，不看能不能编辑。
   const [printMode, setPrintMode] = React.useState<"pay" | "months">("pay");
   const monthTables = React.useMemo(() => monthPrintTables(rows), [rows]);
-  // 未发合计 = 应发合计 − 已发放（两个数都来自 summarizeYear；金额取整统一走 round2）。
-  // 屏幕与打印表尾用同一个值 —— 打印件里不许再算一遍。
-  const unpaidTotal = round2(should - paid);
   function runPrint(mode: "pay" | "months") {
     if (mode === "pay") setSumTab("pay"); // 打印的就是屏幕这张表，先把页签切过去，别让屏幕和纸上不一样
     setPrintMode(mode);
@@ -231,6 +230,7 @@ function YearOverview({
         {pendingAmt ? ` · 待发放 ¥${money(pendingAmt)}` : ""} · 未发 ¥{money(unpaidTotal)}。已发按实际收款人计入（代发不减）；
         无日期的待发放记录按当前年份（{year}）显示，不计入已发。
       </p>
+      {ambiguousCount > 0 && <p className="text-sm text-warn">{ambiguousCount} 组同名待核对。已发按姓名合计，全年应发和未发合计只含归属明确的记录。</p>}
       {offRowsPaid.count > 0 ? (
         <p className="text-xs text-warn">
           另有 {offRowsPaid.count} 笔 ¥{money(offRowsPaid.amount)} 发给本年没有考勤记录的人（不列入下表；总览「已发放」含这部分，别对着差额找错账）。
@@ -275,7 +275,7 @@ function YearOverview({
             </h2>
             <p className="mt-0.5 text-xs text-muted">
               {sumTab === "pay"
-                ? "只列出本年有出勤的人；本年收到「本人收款」却没有考勤记录的，补一行并在备注注明。加班规则没填时加班费按 0。"
+                ? "按本年考勤计算工资。只有已发记录的人员也会列入，已发含代发。加班规则没填时加班费按 0。"
                 : "每月工天和加班小时。只显示本年有出勤的人。"}
             </p>
           </div>
@@ -331,9 +331,9 @@ function YearOverview({
                         {m.pay ? money(m.pay) : "—"}
                       </td>
                     ))}
-                    <td className="p-3 text-right font-medium tabular-nums">{money(r.yearPayAmt)}</td>
+                    <td className="p-3 text-right font-medium tabular-nums">{r.ambiguous ? "—" : money(r.yearPayAmt)}</td>
                     <td className="p-3 text-right tabular-nums">{money(r.paid)}</td>
-                    <td className="p-3 text-right tabular-nums">{money(r.unpaid)}</td>
+                    <td className="p-3 text-right tabular-nums">{r.ambiguous ? "—" : money(r.unpaid)}</td>
                     <td className="p-3 text-xs text-warn">{r.remark}</td>
                   </tr>
                 ))}
@@ -366,7 +366,7 @@ function YearOverview({
                 ) : null}
                 {workRows.map((r) => (
                   <tr className="border-t border-line" key={r.p.id}>
-                    <td className="p-3 font-medium">{r.p.name}</td>
+                    <td className="p-3 font-medium">{r.p.name}{r.ambiguous && `（${r.remark}）`}</td>
                     <td className="p-3 text-muted">{r.p.team}</td>
                     {r.months.map((m, i) => (
                       <td className="p-3 text-right tabular-nums" key={i}>
@@ -396,6 +396,7 @@ function YearOverview({
           year={year}
           rows={rows}
           peopleCount={people.length}
+          ambiguousCount={ambiguousCount}
           filledMonths={filledMonths}
           should={should}
           paid={paid}
@@ -451,7 +452,7 @@ function MonthTable({
     .filter((a) => a.name.trim())
     .map((a) => ({
       name: a.name,
-      team: a.team || byName[a.name]?.team || "",
+      team: a.team || "",
       days: a.days ?? 0,
       otHours: a.otHours ?? 0,
       allowance: a.allowance ?? 0,
@@ -474,7 +475,7 @@ function MonthTable({
   }, [dirty, onDirtyChange]);
   const [pick, setPick] = React.useState("");
   const [selected, setSelected] = React.useState<string[]>([]);
-  const pmap = Object.fromEntries(people.map((p) => [p.name, p]));
+  const pmap = indexPeopleByName(people);
   const used = new Set(rows.map((r) => r.name));
   const unused = people.filter((p) => p.name && !used.has(p.name));
   function addNames(names: string[]) {
@@ -483,8 +484,8 @@ function MonthTable({
       const extra = names
         .filter((n) => n && !have.has(n))
         .map((n) => {
-          const p = pmap[n];
-          const old = byName[n];
+          const p = pmap.get(nameKey(n));
+          const old = p === null ? undefined : byName[n];
           return {
             name: n,
             team: old?.team || p?.team || "",
@@ -521,14 +522,16 @@ function MonthTable({
     toast.success(`已从本月去掉 ${selected.length} 人`);
   }
   const calcRows = rows.map((r) => {
-    const p = pmap[r.name];
+    const p = pmap.get(nameKey(r.name));
     const wage = getWageAt(p, year, month);
-    const calc = monthPay(r, wage);
+    const ambiguous = p === null;
+    const calc = monthPay(ambiguous ? null : r, wage);
     return {
       ...r,
       // 班组：本行写的优先，缺了回落到人员档案 —— 屏幕列与打印件都用这一处，避免两边文案漂移
       teamLabel: r.team || p?.team || "",
-      wageLabel: wageLabel(wage),
+      ambiguous,
+      wageLabel: ambiguous ? AMBIGUOUS_NAME_REMARK : wageLabel(wage),
       rule: wage.otRule || "",
       ot: calc.ot,
       meal: calc.meal,
@@ -541,7 +544,7 @@ function MonthTable({
   // 月表合计只有这一个实现（屏幕页脚 + 打印月表表尾共用同一份 rows 过同一个函数）
   const totals = monthTotals(calcRows);
   const missingRule = calcRows.filter((r) => r.known && !r.rule).length;
-  const unknown = calcRows.filter((r) => !r.known).length;
+  const unknown = calcRows.filter((r) => !r.known && !r.ambiguous).length;
   const sheetRows: MonthSheetRow[] = calcRows.map((r) => ({
     name: r.name,
     team: r.teamLabel,
@@ -551,6 +554,7 @@ function MonthTable({
     deduction: r.deduction,
     remark: r.remark,
     wageLabel: r.wageLabel,
+    ambiguous: r.ambiguous,
     ot: r.ot,
     meal: r.meal,
     pay: r.pay,
@@ -699,7 +703,7 @@ function MonthTable({
               </tr>
             ) : null}
             {calcRows.map((r, i) => (
-              <tr className="border-b border-line last:border-0" key={r.name}>
+              <tr className="border-b border-line last:border-0" key={`${r.name}-${i}`}>
                 <td className="p-2">
                   <input
                     type="checkbox"
@@ -736,10 +740,10 @@ function MonthTable({
                   />
                 </td>
                 <td className="p-2 tabular-nums">{r.wageLabel}</td>
-                <td className="p-2 text-xs">{r.parsed.label || "未设"}</td>
-                <td className="p-2 tabular-nums">¥{money(r.ot)}</td>
-                <td className="p-2 tabular-nums">¥{money(r.meal)}</td>
-                <td className="p-2 font-medium tabular-nums">¥{money(r.pay)}</td>
+                <td className="p-2 text-xs">{r.ambiguous ? "—" : r.parsed.label || "未设"}</td>
+                <td className="p-2 tabular-nums">{r.ambiguous ? "—" : `¥${money(r.ot)}`}</td>
+                <td className="p-2 tabular-nums">{r.ambiguous ? "—" : `¥${money(r.meal)}`}</td>
+                <td className="p-2 font-medium tabular-nums">{r.ambiguous ? "—" : `¥${money(r.pay)}`}</td>
                 <td className="p-2">
                   <Input className="h-9 w-36" value={r.remark} onChange={(e) => patch(i, "remark", e.target.value)} />
                 </td>
@@ -792,6 +796,7 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
           onFiles={async (files) => {
             if (!files.length || uploading) return;
             if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return;
+            const request = captureBookRequest();
             setUploading(true);
             try {
               const taken = docs.map((d: AttendanceDoc) => d.fileName);
@@ -800,7 +805,7 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
                 const id = uid();
                 const pack = await prepareNamedFile(file, attendanceBase(year, month), taken, "");
                 if (!pack) continue;
-                const saved = (await setDoc(id, "attendance", pack.file, { replace: pack.replace })) || pack.file.name;
+                const saved = (await setDoc(id, "attendance", pack.file, { replace: pack.replace, request })) || pack.file.name;
                 taken.push(saved);
                 add({ id, year, month, fileName: saved, remark });
                 uploaded += 1;

@@ -35,7 +35,20 @@ import type { AttendanceRow, Payment, Person } from "./types";
 /** 年度表里「本年没有考勤记录、但有已发记录」那一行的备注（决策二） */
 export const NO_ATTENDANCE_REMARK = "本年无考勤记录";
 
+export const AMBIGUOUS_NAME_REMARK = "同名待核对";
+
+/** undefined 表示无档案，null 表示同名。各导出入口均须保留这一区别。 */
+export function indexPeopleByName(people: Person[]): Map<string, Person | null> {
+  const indexed = new Map<string, Person | null>();
+  for (const person of people) {
+    const key = nameKey(person.name);
+    if (key) indexed.set(key, indexed.has(key) ? null : person);
+  }
+  return indexed;
+}
+
 export interface MonthCell {
+  ambiguousRecord?: boolean;
   days: number;
   pay: number;
   otHours: number;
@@ -44,7 +57,8 @@ export interface MonthCell {
 }
 
 export interface YearPersonRow {
-  person: Person;
+  person: Pick<Person, "id" | "name" | "team">;
+  ambiguous: boolean;
   /** 12 个月（1–12 月，下标 0–11）；同月重复行会累加，与月度表逐行相加一致 */
   months: MonthCell[];
   yearPayAmt: number;
@@ -67,6 +81,9 @@ export interface YearSummary {
   should: number;
   /** 已发放 = 本年所有填了发放日期的记录（按实际收款人，**含代发**；1.8.6 纠正） */
   paid: number;
+  /** 可核算行的未发合计。同名待核对行不参与应发、未发计算。 */
+  unpaid: number;
+  ambiguousCount: number;
   /** 年度表逐行「已发」之和（决策二起必须 == paid） */
   rowsPaidSum: number;
   /** 安全网：本年有已发记录、但没能落到任何一行的人与钱（决策二后恒为 0） */
@@ -100,25 +117,22 @@ export function filledMonthsOf(attendance: { year: number; month: number }[], ye
 /** 一个人的 12 个月（同月多行累加；工资金额走 wage.ts 的唯一算法） */
 export function personMonths(person: Person, attendance: AttendanceRow[], year: number): MonthCell[] {
   const mine = attendance.filter((a) => a.year === year && nameKey(a.name) === nameKey(person.name));
+  return monthlyCells(person, mine, year);
+}
+
+function monthlyCells(person: Person | null, mine: AttendanceRow[], year: number): MonthCell[] {
   return Array.from({ length: 12 }, (_, i) => {
     const month = i + 1;
     const rows = mine.filter((a) => a.month === month);
-    if (!rows.length) return { days: 0, pay: 0, otHours: 0, allowance: 0, deduction: 0 };
-    const wage = getWageAt(person, year, month);
-    const total = rows.reduce<MonthCell>(
-      (acc, a) => {
-        const calc = monthPay(a, wage);
-        return {
-          days: acc.days + calc.days,
-          pay: acc.pay + calc.pay,
-          otHours: acc.otHours + calc.otHours,
-          allowance: acc.allowance + calc.allowance,
-          deduction: acc.deduction + calc.deduction,
-        };
-      },
-      { days: 0, pay: 0, otHours: 0, allowance: 0, deduction: 0 },
-    );
-    return { ...total, days: sumQuantity(rows.map((row) => row.days || 0)), otHours: sumQuantity(rows.map((row) => row.otHours || 0)) };
+    const wage = rows.length && person ? getWageAt(person, year, month) : null;
+    return {
+      days: sumQuantity(rows.map((a) => a.days || 0)),
+      otHours: sumQuantity(rows.map((a) => a.otHours || 0)),
+      ...(!person && rows.some(hasContent) ? { ambiguousRecord: true } : {}),
+      pay: wage ? round2(rows.reduce((sum, a) => sum + monthPay(a, wage).pay, 0)) : 0,
+      allowance: round2(rows.reduce((sum, a) => sum + (a.allowance || 0), 0)),
+      deduction: round2(rows.reduce((sum, a) => sum + (a.deduction || 0), 0)),
+    };
   });
 }
 
@@ -155,33 +169,29 @@ export function summarizeYear(args: {
     const key = ownerKey(p);
     paidByName.set(key, (paidByName.get(key) ?? 0) + p.amount);
   }
-  const peopleByName = new Map<string, Person>();
-  for (const p of people) {
-    const key = nameKey(p.name);
-    if (!peopleByName.has(key)) peopleByName.set(key, p);
-  }
+  const peopleByName = indexPeopleByName(people);
   const rows: YearPersonRow[] = [];
-  for (const person of people) {
-    const key = nameKey(person.name);
+  for (const [key, person] of peopleByName) {
     const mine = attendanceByName.get(key) ?? [];
     const worked = mine.some(hasContent);
     if (!worked) continue;
-    const months = personMonths(person, mine, year);
-    const yearPayAmt = months.reduce((s, m) => s + m.pay, 0);
+    const months = monthlyCells(person, mine, year);
+    const yearPayAmt = round2(months.reduce((s, m) => s + m.pay, 0));
     const yearDays = sumQuantity(months.map((m) => m.days));
     const yearOt = sumQuantity(months.map((m) => m.otHours));
-    const paid = paidByName.get(key) ?? 0;
+    const paid = round2(paidByName.get(key) ?? 0);
     rows.push({
-      person,
+      person: person ?? { id: `ambiguous:${key}`, name: key, team: "" },
+      ambiguous: !person,
       months,
       yearPayAmt,
       yearDays,
       yearOt,
       paid,
-      unpaid: yearPayAmt - paid,
+      unpaid: person ? round2(yearPayAmt - paid) : 0,
       worked,
       noAttendance: false,
-      remark: "",
+      remark: person ? "" : AMBIGUOUS_NAME_REMARK,
     });
   }
   // 决策二：本年没有考勤内容、却有已发记录的人，补一行（全年 0、已发照实列、未发为负数）
@@ -197,41 +207,20 @@ export function summarizeYear(args: {
     .map(([name, amount]) => {
       const paid = round2(amount);
       const known = peopleByName.get(name);
-      const person: Person =
-        known ?? {
-          id: `pay-only:${name}`,
-          name,
-          team: "",
-          personNo: "",
-          idCard: "",
-          gender: "",
-          age: 0,
-          birthday: "",
-          phone: "",
-          dailyWage: 0,
-          monthWage: 0,
-          payType: "day",
-          otRule: "",
-          mealAllowance: 0,
-          bank: "",
-          cardNo: "",
-          address: "",
-          idIssuer: "",
-          idValidFrom: "",
-          idValidTo: "",
-          remark: "",
-        };
+      const ambiguous = known === null;
+      const person = known ?? { id: `${ambiguous ? "ambiguous" : "pay-only"}:${name}`, name, team: "" };
       return {
         person,
+        ambiguous,
         months: zeroMonths(),
         yearPayAmt: 0,
         yearDays: 0,
         yearOt: 0,
         paid,
-        unpaid: -paid,
+        unpaid: ambiguous ? 0 : -paid,
         worked: false,
         noAttendance: true,
-        remark: NO_ATTENDANCE_REMARK,
+        remark: ambiguous ? AMBIGUOUS_NAME_REMARK : NO_ATTENDANCE_REMARK,
       };
     })
     .sort((a, b) => b.paid - a.paid || a.person.name.localeCompare(b.person.name, "zh"));
@@ -249,6 +238,8 @@ export function summarizeYear(args: {
     // 代发 proxyAmt 是它的**子集**（⊆ paid），待发放 pendingAmt 单列不计已发：
     // paid + pendingAmt = 本年全部发放金额。
     paid: paidTotal,
+    unpaid: round2(rows.reduce((s, r) => s + r.unpaid, 0)),
+    ambiguousCount: rows.filter((r) => r.ambiguous).length,
     rowsPaidSum,
     offRowsPaid: {
       count: offRows.length,

@@ -17,6 +17,11 @@ export function uid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+const moneyFormat = new Intl.NumberFormat("zh-CN", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 /**
  * 金额展示：千分位 + 两位小数。
  *
@@ -28,10 +33,7 @@ export function uid(): string {
  */
 export function money(n: number): string {
   const v = Number(n);
-  return (Number.isFinite(v) ? v : 0).toLocaleString("zh-CN", {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  });
+  return moneyFormat.format(Number.isFinite(v) ? v : 0);
 }
 
 // 银行卡号打印格式化：每 4 位一组加空格（如 9999 9999 9999 999）。

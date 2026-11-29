@@ -54,8 +54,8 @@ test("D2 保险合同文件被摊平进影像资料列表（文件名/保单号/
   assert.equal(list.length, 2);
   assert.deepEqual(list.map((c) => c.id), ["ic1", "ic2"]);
   assert.equal(list[0].fileName, "保险合同-PICC-2026-0001-A.pdf");
-  assert.equal(list[0].policyNo, "PICC-2026-0001");
-  assert.equal(list[1].periodStart, "2026-03-01");
+  assert.equal(list[0].owners[0].policyNo, "PICC-2026-0001");
+  assert.equal(list[1].owners[0].periodStart, "2026-03-01");
 });
 
 test("D2 异常数据不炸：没有 contracts / 空文件名 / 缺 id 都跳过，重复 id 只出一条", () => {
@@ -74,12 +74,25 @@ test("D2 异常数据不炸：没有 contracts / 空文件名 / 缺 id 都跳过
   assert.deepEqual(list.map((c) => c.fileName), ["真合同.pdf"]);
 });
 
+test("共用保险合同保留每张所属保单，按年份从全部归属中筛选", () => {
+  const contract = { id: "file", fileName: "共用合同.pdf" };
+  const policies = [
+    policy({ id: "old", periodStart: "2025-01-01", contracts: [contract, contract] }),
+    policy({ id: "new", periodStart: "2026-01-01", contracts: [contract] }),
+  ];
+  assert.deepEqual(insuranceContractFiles(policies).map((f) => f.owners.map((p) => p.id)), [["old", "new"]]);
+  assert.deepEqual(insuranceContractFiles(policies, 2026).map((f) => f.owners.map((p) => p.id)), [["new"]]);
+  assert.deepEqual(insuranceContractFiles(policies, 2024), []);
+});
+
 test("D2/D3 影像资料页真的接上了：类型下拉含「保险合同」、列表收集保单合同、归属不再拼 undefined", async () => {
   const src = await readFile(join(repoRoot, "src/routes/files.tsx"), "utf8");
   assert.match(src, /<option value="insurance">保险合同<\/option>/, "类型下拉缺「保险合同」");
-  assert.match(src, /insuranceContractFiles\(insurancePolicies\)/, "列表没有收集保单里的保险合同");
+  assert.match(src, /insuranceContractFiles\(insurancePolicies,/, "列表没有收集保单里的保险合同");
   assert.match(src, /attendanceDocBelong\(d\)/, "考勤归属没有走兜底函数");
   assert.ok(!/\$\{d\.year\}年\$\{d\.month\}月考勤/.test(src), "旧的 undefined 拼接必须删掉");
-  // 保险合同条目的替换/删除必须落到保单上（不能掉进合同明细的 else 分支）
-  assert.match(src, /r\.source === "insurance"/, "缺少保险合同条目的替换/删除分支");
+  assert.match(src, /useCan\("insurance.view"\)/);
+  assert.match(src, /if \(canViewInsurance && \w+\)/);
+  assert.match(src, /kind="insurance" fileName=\{r.fileName\} readOnly/);
+  assert.doesNotMatch(src, /upsertPolicy/);
 });

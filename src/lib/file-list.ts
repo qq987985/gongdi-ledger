@@ -8,7 +8,7 @@
  *
  * 这两件都是「数据 → 显示字段」的映射，按规范抽成纯函数放 `src/lib/`，页面只负责渲染。
  */
-import type { InsuranceContract, InsurancePolicy } from "./types";
+import type { InsurancePolicy } from "./types";
 
 /**
  * 考勤影像的归属文案。
@@ -23,40 +23,32 @@ export function attendanceDocBelong(d: { year?: number; month?: number } | null 
   return "未标注年月";
 }
 
-/** 保单里的一份保险合同文件（影像资料页要用保单信息做归属与命名） */
+export type PolicyFileOwner = Pick<InsurancePolicy, "id" | "policyNo" | "name" | "periodStart" | "periodEnd">;
+
 export interface InsuranceContractFile {
   id: string;
   fileName: string;
-  policyNo: string;
-  name: string;
-  periodStart: string;
-  periodEnd: string;
+  owners: PolicyFileOwner[];
 }
 
-/**
- * 摊平所有保单的「保险合同」文件。
- * 文件名/文件 id 缺失的条目跳过（同 doc-actions 的 isSafeFileName 口径：空名不进列表）。
- * 同一 id 只出一条（组合险互挂等异常数据里可能重复挂同一份文件）。
- */
-export function insuranceContractFiles(policies: InsurancePolicy[] | undefined | null): InsuranceContractFile[] {
-  const out: InsuranceContractFile[] = [];
-  const seen = new Set<string>();
+/** 同一文件只列一次。先按保单筛选年份，保留该范围内的每个归属。 */
+export function insuranceContractFiles(policies: InsurancePolicy[] | undefined | null, year?: number): InsuranceContractFile[] {
+  const files = new Map<string, InsuranceContractFile>();
   for (const p of policies || []) {
-    const contracts: InsuranceContract[] = Array.isArray(p?.contracts) ? p.contracts : [];
-    for (const c of contracts) {
+    if (!p?.id || !Array.isArray(p.contracts)) continue;
+    const startYear = Number((p.periodStart || "").slice(0, 4));
+    if (year && startYear && startYear !== year) continue;
+    const owner = { id: p.id, policyNo: p.policyNo, name: p.name, periodStart: p.periodStart, periodEnd: p.periodEnd };
+    const seen = new Set<string>();
+    for (const c of p.contracts) {
       const fileName = (c?.fileName || "").trim();
       const id = (c?.id || "").trim();
       if (!fileName || !id || seen.has(id)) continue;
       seen.add(id);
-      out.push({
-        id,
-        fileName,
-        policyNo: p.policyNo || "",
-        name: p.name || "",
-        periodStart: p.periodStart || "",
-        periodEnd: p.periodEnd || "",
-      });
+      const existing = files.get(id);
+      if (existing) existing.owners.push(owner);
+      else files.set(id, { id, fileName, owners: [owner] });
     }
   }
-  return out;
+  return [...files.values()];
 }

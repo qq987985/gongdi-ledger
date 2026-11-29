@@ -9,16 +9,16 @@ function ImportPage() {
         <header>
           <h1 className="font-display text-2xl font-semibold">导入</h1>
           <p className="mt-1 text-sm text-muted">
-            先下模板、按模板填好，再上传。年份在文件名里，或自动按当前年份。要导出请到「导出」页。
+            先下模板、按模板填好，再上传。考勤导入前可核对目标年月。要导出请到「导出」页。
           </p>
         </header>
         <section className="rounded-xl border border-line bg-surface p-5">
           <h2 className="font-semibold">分模块导入</h2>
-          <p className="mt-1 text-sm text-muted">人员、考勤、发放、报销、合同都可以单独导入，导入时可选择「增加」或「替换」。</p>
+          <p className="mt-1 text-sm text-muted">各项独立导入，确认前可核对新增或覆盖范围。参保人员请在「团体保险」里选择保单后导入。</p>
           <div className="mt-4 grid gap-4 md:grid-cols-2">
             <div className="rounded-xl border border-line bg-surface p-5">
               <h3 className="font-semibold">人员</h3>
-              <p className="mt-1 text-sm text-muted">姓名、班组、身份证、工资、加班等。按姓名去重。</p>
+              <p className="mt-1 text-sm text-muted">新姓名可直接新增。已有人员可勾选覆盖，文件未提供的列保留原值。</p>
               <div className="mt-3 flex flex-wrap gap-2">
                 <TplLink href="/api/file/people-template" filename="人员导入模板.xlsx" />
                 <PeopleImport />

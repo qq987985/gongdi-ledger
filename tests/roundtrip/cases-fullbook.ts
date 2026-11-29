@@ -1,3 +1,4 @@
+import * as XLSX from "xlsx";
 import { buildFullWorkbook, mergeExpenses, mergePayments, parseAttendanceSheet, parseFullAttendanceWorkbook } from "../../src/lib/excel";
 import { check, eq, okv } from "./harness";
 import { att, buf, expense, member, payment, person, policy } from "./fixtures";
@@ -41,6 +42,47 @@ export function runFullBook() {
     });
     const parsed = parseFullAttendanceWorkbook(buf(wb), 2025);
     eq(parsed.attendance.map((a) => [a.year, a.month, a.days]).sort(), [[2025, 3, 20], [2026, 3, 30]], "两年考勤");
+  });
+
+  check("整本", "真实 XLSX 的年度工资和工天加班逐笔汇总，同名历史不重复计入个人", () => {
+    const people = [
+      person({ name: "甲 ", dailyWage: 100.05, mealAllowance: 0, otRule: "" }),
+      person({ name: "乙", team: "一班" }), person({ name: "乙 ", team: "二班" }),
+    ];
+    const entry = (name: string, month: number, days: number, otHours: number, year = 2026) =>
+      att({ name, year, month, days, otHours, allowance: 0, deduction: 0 });
+    const attendance = [
+      entry("甲", 4, 0.1, 0.1), entry("甲", 4, 0.1, 0.2), entry("甲 ", 4, 0.2, 0.3),
+      entry("甲", 5, 0.3, 0.3), entry("甲", 4, 1, 2, 2025), entry("乙", 4, 3, 4),
+    ];
+    const payments = [
+      payment({ owner: "甲", receiver: "甲", amount: 20.1 }),
+      payment({ owner: "甲 ", receiver: "代收人", amount: 1.01 }),
+      payment({ owner: "甲", amount: 80, date: "" }),
+      payment({ owner: "甲", amount: 10, date: "2025-11-01" }),
+      payment({ owner: "乙", amount: 200 }),
+    ];
+    const file = buf(buildFullWorkbook({
+      year: 2026, people, attendance, payments,
+      months: [{ year: 2025, month: 4 }, { year: 2026, month: 4 }, { year: 2026, month: 5 }],
+    }));
+    const wb = XLSX.read(file, { type: "array" });
+    const data = (sheet: string) => XLSX.utils.sheet_to_json<(string | number)[]>(wb.Sheets[sheet], { header: 1, defval: "" }).slice(2);
+    const [salary, ...ambiguousSalary] = data("2026年汇总");
+    eq([salary[6], salary[7], ...salary.slice(15)], [40.03, 30.02, 70.05, 21.11, 48.94, "部分发放"], "单行取分、跨月、含代收且排除待发");
+    const [work, ...ambiguousWork] = data("2026年工天加班");
+    eq([...work.slice(9, 13), ...work.slice(27)], [0.4, 0.6, 0.3, 0.3, 0.7, 0.9], "逐月和全年工时");
+    const [prior] = data("2025年汇总");
+    eq([prior[6], ...prior.slice(15, 18)], [100.05, 100.05, 10, 90.05], "上年单独归集");
+    eq(ambiguousSalary.length, 1, "同名只列一个姓名组");
+    eq([ambiguousSalary[0][1], ambiguousSalary[0][2], ambiguousSalary[0][6], ...ambiguousSalary[0].slice(15)],
+      ["乙", "", "", "", 200, "", "同名待核对"], "同名已发一次，工资和差额待核对");
+    eq(ambiguousWork.map((r) => [r[1], r[2], ...r.slice(27)]), [["乙（同名待核对）", "", 3, 4]], "工时按姓名一组合计");
+    const raw = data("2026年4月考勤").find((r) => r[1] === "乙");
+    eq(raw?.slice(7, 14), ["", "同名待核对", "", "", "", "", ""], "原始月表不套用同名档案标准，备注保留");
+    eq(parseFullAttendanceWorkbook(file, 2026).attendance.map((a) => [a.year, a.month, a.name.trim(), a.days, a.otHours]),
+      [[2025, 4, "甲", 1, 2], [2026, 4, "甲", 0.1, 0.1], [2026, 4, "甲", 0.1, 0.2],
+       [2026, 4, "甲", 0.2, 0.3], [2026, 4, "乙", 3, 4], [2026, 5, "甲", 0.3, 0.3]], "各月原始行完整保留");
   });
 
   check("整本", "单年度整本备份/考勤导出（sheet 名不带年份）在导入年份不同时，考勤年份不能被改", () => {
