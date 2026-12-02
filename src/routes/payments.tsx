@@ -16,6 +16,7 @@ import { money, confirmBatchDelete, toggleSel, uid } from "~/lib/utils";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { withLedgerUndo } from "~/lib/ledger-undo";
+import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { useGuardedClose } from "~/lib/confirm-close";
 import { ALL_BUCKETS, bucketRaw } from "~/lib/buckets";
 import { round2 } from "~/lib/wage";
@@ -47,6 +48,13 @@ function emptyPayment(): Payment {
 }
 
 function PaymentsPage() {
+  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
+  const lastIdentity = React.useRef(identity);
+  if (identity !== null) lastIdentity.current = identity;
+  return <PaymentLedger key={lastIdentity.current} identity={identity} />;
+}
+
+function PaymentLedger({ identity }: { identity: string | null }) {
   const store = useApp();
   const { year, people, payments, addPayment, addPayments, patchPayments, removePayments } = store;
   const names = people.map((p) => p.name);
@@ -68,6 +76,7 @@ function PaymentsPage() {
   const [pendingOpen, setPendingOpen] = React.useState(false);
   // 只读账号：编辑/新增/删除/保存入口一律拦在入口（A 组报告第 17 项同源）
   const canEditPay = useCanSave("payments.edit");
+  const canDeletePay = useCanSave("payments.delete");
   const yearOpts = React.useMemo(() => {
     const set = new Set([...years, year, fromY, toY]);
     for (const p of payments) {
@@ -92,7 +101,15 @@ function PaymentsPage() {
   const ownerNames = [...new Set([...names, ...payments.map((p) => p.owner)].filter(Boolean))];
   const receiverNames = [...new Set([...names, ...payments.map((p) => p.receiver)].filter(Boolean))];
   const sources = [...new Set(payments.map((p) => p.source).filter(Boolean))];
-  const allChecked = pageRows.length > 0 && pageRows.every((p) => selected.includes(p.id));
+  const selectedSet = React.useMemo(() => new Set(selected), [selected]);
+  const picked = React.useMemo(() => selectedSet.size ? filtered.filter((p) => selectedSet.has(p.id)) : [], [filtered, selectedSet]);
+  const pickedTotal = React.useMemo(() => paymentSummary(picked).total, [picked]);
+  // 隐藏或已删除的记录退出勾选。翻页不改变 filtered，仍可跨页选取。
+  React.useEffect(() => {
+    if (picked.length < selected.length) setSelected(picked.map((p) => p.id));
+  }, [picked, selected.length]);
+  const allChecked = pageRows.length > 0 && pageRows.every((p) => selectedSet.has(p.id));
+  const someChecked = pageRows.some((p) => selectedSet.has(p.id));
   // 分组面板（人员行含代发 + 「待发放」）与「全部实际收款人」的打印汇总同一份数据。
   // 以前这里 `.slice(0, 12)`，超过 12 个人就不显示，面板金额之和 < 汇总（用户报的「统计显示不全」）。
   const panel = React.useMemo(() => panelRows(filtered), [filtered]);
@@ -120,15 +137,16 @@ function PaymentsPage() {
     setTimeout(() => window.print(), 0);
   }
   function dropIds(ids: string[], hint: string) {
-    if (!ids.length) return;
-    if (blockedWrite("payments.delete", permLabel("payments.delete"))) return;
-    if (!confirmBatchDelete("发放记录", ids.length, "只删发放流水。人员档案和考勤不动。", true)) return;
+    if (!ids.length || identity === null || identity !== ledgerIdentitySnapshot()) return false;
+    if (blockedWrite("payments.delete", permLabel("payments.delete"))) return false;
+    if (!confirmBatchDelete("发放记录", ids.length, "只删发放流水。人员档案和考勤不动。", true)) return false;
     withLedgerUndo("删除发放", ["payments"], () => removePayments(ids), "payments.delete", "发放");
     setSelected((s) => s.filter((id) => !ids.includes(id)));
     toast.success(hint);
+    return true;
   }
   function applyDate(ids: string[], raw: string) {
-    if (!ids.length) return;
+    if (!ids.length || identity === null || identity !== ledgerIdentitySnapshot()) return;
     if (blockedWrite("payments.edit", permLabel("payments.edit"))) return;
     const d = parseDateYmd(raw) || raw.trim();
     if (!d) {
@@ -215,7 +233,7 @@ function PaymentsPage() {
           <header className="flex flex-wrap items-end justify-between gap-3">
           <div>
             <h1 className="font-display text-2xl font-semibold">发放记录</h1>
-            <p className="mt-1 max-w-xl text-sm text-muted">点「编辑」弹出编辑。点一行是勾选。点遮罩或 Esc 关闭。</p>
+            <p className="mt-1 max-w-xl text-sm text-muted">点行可勾选，支持跨页。更改筛选时，仅保留仍符合条件的勾选项。</p>
           </div>
           <div className="flex flex-wrap gap-2">
             <TplLink href="/api/file/payment-template" filename="发放记录导入模板.xlsx" />
@@ -263,7 +281,7 @@ function PaymentsPage() {
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <Input className="max-w-xs" placeholder="搜索实际收款人 / 收款人" value={q} onChange={(e) => setQ(e.target.value)} />
+          <Input className="max-w-xs" aria-label="搜索实际收款人或收款人" placeholder="搜索实际收款人 / 收款人" value={q} onChange={(e) => setQ(e.target.value)} />
           <select aria-label="发放方筛选" className="field-select w-auto max-w-xs" value={batch} onChange={(e) => setBatch(e.target.value)}>
             <option value={ALL_BUCKETS}>全部发放方</option>
             {batches.map((b) => (
@@ -281,6 +299,7 @@ function PaymentsPage() {
               <button
                 type="button"
                 key={k}
+                aria-pressed={status === k}
                 className={`h-8 rounded-full px-3 ${status === k ? "bg-accent text-accent-fg" : "text-muted"}`}
                 onClick={() => setStatus(k as any)}
               >
@@ -313,18 +332,29 @@ function PaymentsPage() {
               打印汇总
             </Button>
           </span>
-          {selected.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-2">
-              <Input type="date" className="w-40" value={fillDate} onChange={(e) => setFillDate(e.target.value)} />
-              <Button size="sm" type="button" onClick={() => applyDate(selected, fillDate)}>
-                给所选补日期（{selected.length}）
-              </Button>
-              <Button variant="danger" size="sm" type="button" onClick={() => dropIds(selected, `已删除 ${selected.length} 笔发放`)}>
-                删除所选（{selected.length}）
-              </Button>
-            </div>
-          ) : null}
         </div>
+        {picked.length > 0 ? (
+          <section aria-label="发放选择操作" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-surface p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <strong className="text-sm tabular-nums">已选 {picked.length} 笔 · ¥{money(pickedTotal)}</strong>
+              {allChecked && picked.length < filtered.length ? (
+                <Button size="sm" variant="outline" type="button" onClick={() => setSelected(filtered.map((p) => p.id))}>选中全部筛选结果（{filtered.length}笔）</Button>
+              ) : null}
+              <Button size="sm" variant="ghost" type="button" onClick={() => setSelected([])}>清空选择</Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              {canEditPay ? <>
+                <Input type="date" aria-label="批量发放日期" className="w-40" value={fillDate} onChange={(e) => setFillDate(e.target.value)} />
+                <Button size="sm" type="button" disabled={!fillDate || identity === null} onClick={() => applyDate(picked.map((p) => p.id), fillDate)}>
+                  给所选补日期
+                </Button>
+              </> : null}
+              {canDeletePay ? <Button variant="danger" size="sm" type="button" disabled={identity === null} onClick={() => dropIds(picked.map((p) => p.id), `已删除 ${picked.length} 笔发放`)}>
+                删除所选
+              </Button> : null}
+            </div>
+          </section>
+        ) : null}
         <WideTable id="payments" pager={pager as any}>
           <table className="wide-table text-sm">
             <thead className="border-b border-line text-xs text-muted">
@@ -334,11 +364,14 @@ function PaymentsPage() {
                     type="checkbox"
                     className="size-4"
                     checked={allChecked}
+                    ref={(node) => { if (node) node.indeterminate = someChecked && !allChecked; }}
                     onChange={(e) => {
+                      const check = e.target.checked;
                       const ids = pageRows.map((p) => p.id);
-                      setSelected((s) => (e.target.checked ? [...new Set([...s, ...ids])] : s.filter((id) => !ids.includes(id))));
+                      setSelected((s) => (check ? [...new Set([...s, ...ids])] : s.filter((id) => !ids.includes(id))));
                     }}
-                    aria-label="全选发放记录"
+                    aria-label="全选本页发放记录"
+                    title="全选或取消本页发放记录"
                   />
                 </th>
                 <th className="p-3">操作</th>
@@ -355,22 +388,25 @@ function PaymentsPage() {
               {filtered.length === 0 ? (
                 <tr>
                   <td colSpan={9} className="p-8 text-center text-sm text-muted">
-                    还没有发放记录。点右上角「新增发放」。
+                    {payments.length ? "当前筛选没有发放记录，可调整月份、状态、发放方或姓名。" : canEditPay ? "还没有发放记录。点「新增发放」登记第一笔。" : "本台账还没有发放记录。"}
                   </td>
                 </tr>
               ) : null}
               {pageRows.map((p, i) => (
                 <tr
                   key={p.id}
-                  className={`group border-b border-line last:border-0 hover:bg-accent-soft ${editing?.id === p.id || selected.includes(p.id) ? "bg-accent-soft" : ""}`}
+                  className={`group border-b border-line last:border-0 hover:bg-accent-soft ${editing?.id === p.id || selectedSet.has(p.id) ? "bg-accent-soft" : ""}`}
                   onClick={() => setSelected((s) => toggleSel(s, p.id, !s.includes(p.id)))}
                 >
                   <td className="p-3" onClick={(e) => e.stopPropagation()}>
                     <input
                       type="checkbox"
                       className="size-4"
-                      checked={selected.includes(p.id)}
-                      onChange={(e) => setSelected((s) => toggleSel(s, p.id, e.target.checked))}
+                      checked={selectedSet.has(p.id)}
+                      onChange={(e) => {
+                        const check = e.target.checked;
+                        setSelected((s) => toggleSel(s, p.id, check));
+                      }}
                       aria-label={`选择 ${p.owner} ${p.date}`}
                     />
                   </td>
@@ -455,11 +491,11 @@ function PaymentsPage() {
               setEditing(row);
               toast.success("发放已保存");
             }}
-            onDelete={() => {
-              dropIds([editing.id], "已删除 1 笔发放");
+            onDelete={canDeletePay ? () => {
+              if (!dropIds([editing.id], "已删除 1 笔发放")) return;
               setEditing(null);
               setCreating(false);
-            }}
+            } : undefined}
           />
         ) : null}
         {panel.length > 0 ? (
@@ -602,7 +638,7 @@ function PaymentEditor({
   onCancel: () => void;
   /** 返回 false = 这次没存下去（只读账号被拦下）。此时**不许**复位脏标记 */
   onSave: (row: Payment) => void | boolean;
-  onDelete: () => void;
+  onDelete?: () => void;
 }) {
   const [c, setC] = React.useState<Payment>(() => ({ ...draft }));
   const { markDirty, resetDirty, requestClose } = useGuardedClose(onCancel);
@@ -678,7 +714,7 @@ function PaymentEditor({
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line py-3">
           <h2 className="font-display text-lg font-semibold">{creating ? "新增发放" : c.owner ? `编辑发放 · ${c.owner}` : "编辑发放"}</h2>
           <div className="btn-row">
-            {!creating ? (
+            {!creating && onDelete ? (
               <Button variant="danger" type="button" onClick={onDelete}>
                 删除
               </Button>

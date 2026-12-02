@@ -7,6 +7,7 @@ import { Badge } from "~/components/ui/badge";
 import { Need, useCan, useCanSave } from "~/components/can";
 import { YmPick, rangeLabel } from "~/components/ym-pick";
 import { PersonQueryResults, TeamQueryResults } from "~/components/query-results";
+import { PayslipPeoplePicker } from "~/components/payslip-people-picker";
 import { QuerySheet } from "~/components/query-sheet";
 import { WagePrintTable } from "~/components/wage-print-table";
 import { PhotoSlot } from "~/components/photo-slot";
@@ -16,7 +17,7 @@ import { derivedYears } from "~/lib/dates";
 import { parseOtRule, wageLabel } from "~/lib/wage";
 import { buildQueryResults, buildQuerySlips, queryAvailableDates, queryPrintResults, queryMonthRange, queryTeamResults, type QueryContent, type QueryMonthRef, type QuerySlip } from "~/lib/query-data";
 import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
-import { groupBuckets, inBucket } from "~/lib/buckets";
+import { groupBuckets } from "~/lib/buckets";
 // 收款人判定（receiverOf / isProxyReceiver）与姓名比较键（nameKey / ownerKey）都只有一处实现
 import { isProxyReceiver, nameKey, receiverOf } from "~/lib/payments-stats";
 import { permLabel } from "~/lib/perms";
@@ -36,7 +37,7 @@ function CopyField({ label, value, mono = false }: { label: string; value: strin
     }
     if (copyText(text)) {
       setOk(true);
-      toast.success(`已复制${label}：${text}`);
+      toast.success(`已复制${label}`);
       window.setTimeout(() => setOk(false), 1600);
     } else toast.error("复制失败，请长按文字手动选择");
   }
@@ -56,6 +57,19 @@ function CopyField({ label, value, mono = false }: { label: string; value: strin
         {ok ? <Check className="size-4" /> : <Copy className="size-4" />}
       </span>
     </button>
+  );
+}
+
+function PersonDetails({ children }: { children: React.ReactNode }) {
+  const [expanded, setExpanded] = React.useState(false);
+  const panelId = React.useId();
+  return (
+    <section>
+      <Button type="button" variant="outline" size="sm" aria-expanded={expanded} aria-controls={panelId} onClick={() => setExpanded(!expanded)}>
+        人员资料与证件影像<ChevronDown aria-hidden="true" className={`size-4 ${expanded ? "rotate-180" : ""}`} />
+      </Button>
+      <div id={panelId} hidden={!expanded} className="mt-3 space-y-3">{expanded ? children : null}</div>
+    </section>
   );
 }
 
@@ -253,7 +267,7 @@ function QueryForm({ identity }: { identity: string | null }) {
   const printableSelection = React.useMemo(() => queryPrintResults(results, printIds, scope === "team" ? activeTeam : undefined).filter((row) => row.recordMonths.length || row.pays.length), [results, printIds, scope, activeTeam]);
   const slips = React.useMemo(() => buildQuerySlips(printableSelection), [printableSelection]);
   const effectiveSlips = slips.filter((slip) => printMode === "pays" ? slip.pays.length > 0 : printMode === "wage" ? slip.months.length > 0 : true);
-  const selectedCount = printableSelection.length;
+  const selectedCount = printIds.length;
   function chooseScope(next: "person" | "team") {
     setScope(next);
     setPrintKind("query");
@@ -323,25 +337,18 @@ function QueryForm({ identity }: { identity: string | null }) {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div><h2 className="text-sm font-semibold">打印工资条</h2><p className="mt-1 text-xs text-muted">考勤 {rangeLabelText}；打款 {paymentRangeLabel}。{scope === "team" ? `仅限当前班组「${teamLabel}」。` : "可勾选人员与打印内容。"}</p></div>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button variant="outline" size="sm" type="button" onClick={() => setShowPicker((value) => !value)}>选择人员{selectedCount ? `（已选 ${selectedCount}）` : ""}<ChevronDown className={`size-3.5 transition-transform ${showPicker ? "rotate-180" : ""}`} /></Button>
+                  <Button variant="outline" size="sm" type="button" aria-expanded={showPicker} onClick={() => setShowPicker((value) => !value)}>选择人员{selectedCount ? `（已选 ${selectedCount}）` : ""}<ChevronDown className={`size-3.5 transition-transform ${showPicker ? "rotate-180" : ""}`} /></Button>
                   <label className="inline-flex items-center gap-1.5 text-sm">打印<select className="field-select w-auto px-2 py-1.5" aria-label="工资条打印内容" value={printMode} onChange={(e) => setPrintMode(e.target.value as "wage" | "both" | "pays")}><option value="both">工资 + 打款记录</option><option value="wage">仅工资</option><option value="pays">仅打款记录</option></select></label>
                   <Button size="sm" type="button" onClick={() => {
                     if (!selectedCount) { toast.error("先勾选要打印的人"); return; }
-                    if (!effectiveSlips.length) { toast.error(printMode === "pays" ? "所选人在该区间没有打款记录" : "所选人在该区间没有出勤或打款，没有工资条"); return; }
+                    if (!effectiveSlips.length) { toast.error(printMode === "pays" ? "所选人在该区间没有打款记录" : "所选人在该区间没有符合当前打印内容的记录"); return; }
                     requestPrint("slips");
                   }}>打印工资条 {effectiveSlips.length} 张</Button>
                 </div>
               </div>
-              {showPicker ? <div className="mt-3 rounded-lg border border-line bg-bg-elevated p-3">
-                <div className="flex flex-wrap gap-2">
-                  <Button variant="ghost" size="sm" type="button" onClick={() => setPrintIds(printablePeople.filter((row) => !row.ambiguous).map((row) => row.person.id))}>全选{scope === "team" ? "本班组" : ""}</Button>
-                  <Button variant="ghost" size="sm" type="button" onClick={() => setPrintIds([])}>清空</Button>
-                  {scope === "person" ? teams.map((bucket) => <Button key={bucket.value} variant="ghost" size="sm" type="button" onClick={() => setPrintIds(results.filter((row) => !row.ambiguous && inBucket(row.person.team, bucket.value)).map((row) => row.person.id))}>{bucket.label}</Button>) : null}
-                </div>
-                <div className="mt-3 flex flex-wrap gap-x-4 gap-y-2 text-sm">
-                  {printablePeople.map((row) => <label key={row.person.id} className="inline-flex items-center gap-1.5"><input type="checkbox" className="size-4" disabled={row.ambiguous} checked={printableSelection.some((item) => item.person.id === row.person.id)} onChange={(e) => setPrintIds((ids) => e.target.checked ? [...new Set([...ids, row.person.id])] : ids.filter((id) => id !== row.person.id))} />{row.person.name}{row.ambiguous ? "（同名待核对）" : ""}</label>)}
-                </div>
-              </div> : null}
+              {showPicker ? <PayslipPeoplePicker key={scope === "team" ? activeTeam : "person"}
+                people={printablePeople} scope={scope} selectedIds={printIds} slipCount={effectiveSlips.length} onChange={setPrintIds}
+              /> : null}
             </section>
           ) : null}
           {scope === "team" ? <TeamQueryResults summary={teamSummary} label={rangeLabelText} teamLabel={teamLabel} content={content} onPerson={showPerson} /> : p && result ? (
@@ -352,25 +359,27 @@ function QueryForm({ identity }: { identity: string | null }) {
                 <Badge>{p.team}</Badge>
                 {overAgeLabel(p.age, p.gender) === "超龄" ? <Badge tone="warn">超龄</Badge> : null}
               </div>
-              <div className="grid gap-3 md:grid-cols-2">
-                <CopyField label="身份证号" value={p.idCard} mono />
-                <CopyField label="身份证签发机关" value={p.idIssuer} />
-                <CopyField label="身份证有效期开始" value={p.idValidFrom} />
-                <CopyField label="身份证有效期结束" value={p.idValidTo} />
-                <CopyField label="联系电话" value={p.phone} mono />
-                <CopyField label="开户行" value={p.bank} />
-                <CopyField label="银行卡号" value={p.cardNo} mono />
-                <CopyField label="户籍地址" value={p.address} />
-                <CopyField label="IC卡号" value={p.personNo} mono />
-                <CopyField label="计薪方式" value={p.payType === "month" ? "按月" : "按工天"} />
-                <CopyField label="工资" value={wageLabel(p)} />
-                <CopyField label="加班规则" value={parseOtRule(p.otRule).label} />
-              </div>
-              <div className="grid gap-4 md:grid-cols-3">
-                <PhotoSlot name={p.name} kind="id" readOnly={!canEditPhotos} />
-                <PhotoSlot name={p.name} kind="bank" readOnly={!canEditPhotos} />
-                <PhotoSlot name={p.name} kind="ic" readOnly={!canEditPhotos} />
-              </div>
+              <PersonDetails key={p.id}>
+                <div className="grid gap-3 md:grid-cols-2">
+                  <CopyField label="身份证号" value={p.idCard} mono />
+                  <CopyField label="身份证签发机关" value={p.idIssuer} />
+                  <CopyField label="身份证有效期开始" value={p.idValidFrom} />
+                  <CopyField label="身份证有效期结束" value={p.idValidTo} />
+                  <CopyField label="联系电话" value={p.phone} mono />
+                  <CopyField label="开户行" value={p.bank} />
+                  <CopyField label="银行卡号" value={p.cardNo} mono />
+                  <CopyField label="户籍地址" value={p.address} />
+                  <CopyField label="IC卡号" value={p.personNo} mono />
+                  <CopyField label="计薪方式" value={p.payType === "month" ? "按月" : "按工天"} />
+                  <CopyField label="工资" value={wageLabel(p)} />
+                  <CopyField label="加班规则" value={parseOtRule(p.otRule).label} />
+                </div>
+                <div className="grid gap-4 md:grid-cols-3">
+                  <PhotoSlot name={p.name} kind="id" readOnly={!canEditPhotos} />
+                  <PhotoSlot name={p.name} kind="bank" readOnly={!canEditPhotos} />
+                  <PhotoSlot name={p.name} kind="ic" readOnly={!canEditPhotos} />
+                </div>
+              </PersonDetails>
               </> : <div className="flex flex-wrap items-center gap-2"><h2 className="font-display text-xl font-semibold">{p.name}</h2><Badge>{p.team?.trim() || "未分班组"}</Badge></div>}
               <PersonQueryResults result={result} label={rangeLabelText} content={content} />
               {content === "wage" && !result.ambiguous ? <>

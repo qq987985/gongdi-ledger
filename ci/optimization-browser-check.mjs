@@ -74,6 +74,36 @@ try {
 
   if (!process.argv.includes("--cache-only")) {
     await goto("/people");
+    const upper = page.getByRole("group", { name: "表格上方分页" });
+    const lower = page.getByRole("group", { name: "表格下方分页" });
+    const number = upper.getByRole("spinbutton", { name: "跳转页码" });
+    const search = page.getByPlaceholder("搜索姓名 / 身份证 / 电话");
+    for (const width of [1440, 375, 390]) {
+      await page.setViewportSize({ width, height: width === 1440 ? 1000 : 700 });
+      await upper.getByLabel("每页条数").selectOption("10");
+      await number.fill("0");
+      await number.press("Enter");
+      assert.ok(await number.evaluate((el) => !el.checkValidity()));
+      await number.fill("2");
+      await number.press("Enter");
+      await upper.getByText(/第 11–/).waitFor();
+      await lower.getByRole("button", { name: "上一页" }).click();
+      await upper.getByText(/第 1–10 条/).waitFor();
+      await page.waitForFunction(() => {
+        const group = document.activeElement;
+        if (group?.getAttribute("aria-label") !== "表格上方分页") return false;
+        const rect = group.getBoundingClientRect();
+        return rect.top >= 0 && rect.bottom < innerHeight / 2 && rect.left >= 0 && rect.right <= innerWidth + 1;
+      });
+      await search.fill("没有此测试人员");
+      await upper.getByText("共 0 条", { exact: true }).waitFor();
+      assert.equal(await lower.count(), 0);
+      await search.fill("");
+      await upper.getByText(/第 1–10 条/).waitFor();
+    }
+    await page.setViewportSize({ width: 1440, height: 1000 });
+    results.push({ check: "分页跳转、无效页码、表尾翻页定位与筛选重置", sizes: [1440, 375, 390], passed: true });
+    await goto("/people");
     // 存储写失败不应让拖动事件遗留，也不能阻碍本次调整。
     await page.evaluate(() => {
       const original = Storage.prototype.setItem;
@@ -83,6 +113,7 @@ try {
       };
     });
     const cell = page.locator(".wide-scroll thead th").nth(2);
+    await cell.scrollIntoViewIfNeeded();
     const rect = await cell.boundingBox();
     assert.ok(rect);
     await page.mouse.move(rect.x + rect.width - 2, rect.y + rect.height / 2);

@@ -128,7 +128,7 @@ try {
   await dates({ 从年: 2025, 从月: 12, 到年: 2026, 到月: 1 });
   await printPdf("打印查询结果", "history-wage-table", ["日工资", "100.00", "加班折算", "月工资", "3,000.00", "315.00", "3,119.00", "29.00"], ["999.00", "工资计算", "= ¥", "折算工资", "折算日工资"]);
   await page.getByRole("button", { name: "选择人员", exact: true }).click();
-  await page.getByRole("button", { name: "清空", exact: true }).click();
+  assert.ok(await page.getByRole("button", { name: "清空全部已选", exact: true }).isDisabled());
   await page.getByRole("checkbox", { name: people[1].name, exact: true }).check();
   await printPdf("打印工资条 1 张", "history-slip", ["工资条", "日工资", "加班折算", "出勤工资", "加班工资", "3,119.00", "餐补", "罚款", "扣款"], ["999.00", "工资计算", "= ¥", "折算工资", "折算日工资"]);
   await page.getByLabel("查询姓名", { exact: true }).fill(people[2].name);

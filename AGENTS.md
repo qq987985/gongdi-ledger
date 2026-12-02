@@ -49,6 +49,8 @@
 
 ## 结构、界面与打印
 
+- 发放的跨页勾选受当前筛选限制。报销可跨筛选选取，已失效记录要从选择和打印中移除。工资条加选和清空的范围见开发规范 §6.11。
+
 - 存储 paths ← assets ← nas-fs；Excel common ← 实体 ← full；lib 不依赖 routes/components。types 保持叶子。
 - 禁新增环；既有 update/docker ↔ update/log 例外仅按规范 §12.3。拆文件同步守卫路径，不机械追求行数。
 - 外壳 components/shell，设置 components/settings，更新 lib/update；优先复用既有业务模块。

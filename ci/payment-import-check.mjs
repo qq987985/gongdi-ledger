@@ -63,6 +63,48 @@ try {
   seed = await read();
   const unrelated = (s) => Object.fromEntries(["people", "attendance", "expenses", "contracts", "contractEntries", "insurancePolicies", "insuranceMembers"].map((k) => [k, s[k]]));
 
+  // 两页待发与一笔已发：操作范围只包含当前筛选仍匹配的勾选项。
+  const pending = Array.from({ length: 11 }, (_, i) => p(`pick-${i}`, i + 1, ""));
+  const hidden = { ...p("pick-hidden", 300), owner: "合成测试乙", receiver: "合成测试乙" };
+  const beforePick = await ctx.request.get("/api/ledger");
+  assert.equal((await ctx.request.put("/api/ledger", {
+    headers: { "if-match": beforePick.headers()["x-ledger-revision"] || "" },
+    data: { ...seed, year: 2026, payments: [hidden, ...pending] },
+  })).status(), 200);
+  await page.goto("/payments");
+  await page.getByLabel("选择 合成测试乙 2026-11-01").check();
+  const search = page.getByPlaceholder("搜索实际收款人 / 收款人");
+  await search.fill("合成测试甲");
+  assert.equal(await page.getByRole("button", { name: /删除所选/ }).count(), 0, "已隐藏的勾选项必须退出批量操作");
+  await search.fill("");
+  assert.equal(await page.getByLabel("选择 合成测试乙 2026-11-01").isChecked(), false, "恢复筛选不应重新选中乙");
+  await page.getByRole("button", { name: /^待发放/ }).click();
+  await page.getByLabel("每页条数").first().selectOption("10");
+  const bar = page.getByRole("region", { name: "发放选择操作" });
+  await page.getByLabel("全选本页发放记录").check();
+  assert.match(await bar.innerText(), /已选 10 笔/);
+  await page.getByRole("button", { name: "下一页" }).first().click();
+  await page.getByLabel("全选本页发放记录").check();
+  assert.match(await bar.innerText(), /已选 11 笔 · ¥66.00/);
+  for (const width of [1440, 375, 390]) {
+    await page.setViewportSize({ width, height: width === 1440 ? 1000 : 844 });
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+    await bar.getByRole("button", { name: "清空选择" }).click({ trial: true });
+  }
+  await bar.getByRole("button", { name: "清空选择" }).click();
+  assert.equal(await bar.count(), 0);
+  await page.getByLabel("全选本页发放记录").check();
+  await bar.getByRole("button", { name: /选中全部筛选结果/ }).click();
+  await bar.getByLabel("批量发放日期").fill("2026-11-02");
+  const batchWrite = page.waitForResponse((r) => r.url().endsWith("/api/ledger") && r.request().method() === "PUT");
+  await bar.getByRole("button", { name: /给所选补日期/ }).click();
+  assert.equal((await batchWrite).status(), 200);
+  const completed = (await read()).payments;
+  assert.deepEqual(completed.find((r) => r.id === hidden.id), hidden);
+  assert.equal(completed.filter((r) => r.date === "2026-11-02").length, 11);
+  report.push("发放筛选排除隐藏勾选，跨页勾选、清空、全选筛选结果及补日期实际保存；三种宽度无横向溢出");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+
   await reset();
   const changed = fileFor([p("synthetic-a", 120, "2026-11-02")]);
   await upload(changed);
@@ -169,6 +211,32 @@ try {
   await page.unroute("**/api/auth");
   assert.equal((await read()).empty, true);
   report.push("真实切册在途预览即时失效，禁止确认，全程0 PUT，目标空册保持空");
+
+  // 两本账都有同一个记录编号，旧勾选也不能带进另一册。
+  await page.goto("about:blank");
+  const other = { ...originals[0], owner: "同编号乙册" };
+  assert.equal((await ctx.request.put("/api/ledger", { headers: { "if-match": "" }, data: { ...seed, payments: [other] } })).status(), 200);
+  await page.goto("/payments");
+  await page.getByRole("checkbox", { name: /选择 同编号乙册/ }).check();
+  await bar.waitFor();
+  await page.getByRole("combobox", { name: "当前台账", exact: true }).first().selectOption("default");
+  await page.getByRole("checkbox", { name: /选择 合成测试甲/ }).first().waitFor();
+  assert.equal(await bar.count(), 0, "另一册的同编号发放必须重新勾选");
+  assert.equal((await read()).payments.find((r) => r.id === other.id).owner, originals[0].owner);
+  report.push("切换有相同发放编号的台账，选择栏清空");
+
+  const username = `pay-view-${Date.now()}`;
+  assert.equal((await ctx.request.post("/api/auth", { data: { op: "createUser", username, password: "12345678", perms: "people.view payments.view" } })).status(), 200);
+  const reader = await browser.newContext({ baseURL, viewport: { width: 375, height: 844 } });
+  assert.equal((await reader.request.post("/api/auth", { data: { op: "login", username, password: "12345678" } })).status(), 200);
+  const readerPage = await reader.newPage();
+  await readerPage.goto("/payments");
+  await readerPage.getByRole("checkbox", { name: /选择 合成测试甲/ }).first().check();
+  const readerBar = readerPage.getByRole("region", { name: "发放选择操作" });
+  await readerBar.waitFor();
+  assert.equal(await readerBar.getByRole("button", { name: /给所选补日期|删除所选/ }).count(), 0);
+  await reader.close();
+  report.push("只读账号可核对已选金额，批量修改及删除入口隐藏");
   assert.deepEqual(errors, [], "浏览器不能有运行时错误");
   console.log(JSON.stringify({ passed: report.length, checks: report, screenshots: shotDir }, null, 2));
 } finally { await browser.close(); }

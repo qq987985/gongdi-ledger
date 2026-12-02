@@ -89,7 +89,14 @@ function ExpensesPage() {
   const [status, setStatus] = React.useState("all");
   const [claimant, setClaimant] = React.useState(ALL_BUCKETS);
   const [scope, setScope] = React.useState("year");
-  const [selected, setSelected] = React.useState<string[]>([]);
+  const [pickedIds, setSelected] = React.useState<string[]>([]);
+  const batchRows = React.useMemo(() => {
+    const picked = new Set(pickedIds);
+    return list.filter((row) => picked.has(row.id));
+  }, [list, pickedIds]);
+  const selected = React.useMemo(() => batchRows.map((row) => row.id), [batchRows]);
+  // 只根据整本费用剔除已消失的编号，保留筛选外的勾选。同编号日后重新导入也应重新选择。
+  if (selected.length < pickedIds.length) setSelected(selected);
   const [editing, setEditing] = React.useState<any | null>(null);
   const [creating, setCreating] = React.useState(false);
   const [view, setView] = React.useState<"details" | "batches">("details");
@@ -162,14 +169,20 @@ function ExpensesPage() {
     () => expensePrintRows({ list, selected, shown, printStatus }),
     [list, selected, shown, printStatus],
   );
-  const selectedIds = new Set(selected);
-  const batchRows = list.filter((row) => selectedIds.has(row.id));
   const batchTotal = expenseTotals(batchRows).amount;
   const shownIds = new Set(shown.map((row) => row.id));
   const hiddenSelected = batchRows.filter((row) => !shownIds.has(row.id)).length;
   const batches = React.useMemo(() => expensePayoutBatches(list), [list]);
   const visibleBatches = batches.filter((batch) => batch.rows.some((row) => shownIds.has(row.id)));
   const pending = shown.filter((row) => row.status === "未报销" && !row.payoutId);
+  function openSelectedPayout() {
+    payout.open(selected);
+  }
+  function changeView(next: typeof view) {
+    if (view === next) return;
+    setView(next);
+    setSelected([]);
+  }
   function del(ids: string[]) {
     const targets = list.filter((row) => ids.includes(row.id));
     if (!targets.length) return;
@@ -208,7 +221,9 @@ function ExpensesPage() {
               </p>
             </div>
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" disabled={!canEditExpense || payout.context === null || payout.busy} onClick={() => payout.open([])}>登记收款</Button>
+              <Button type="button" variant="outline" disabled={!canEditExpense || payout.context === null || payout.busy} onClick={openSelectedPayout}>
+                {batchRows.length ? `登记收款（已选 ${batchRows.length} 笔）` : "登记收款"}
+              </Button>
               <TplLink href="/api/file/expense-template" filename="报销单导入模板.xlsx" />
               <ExpenseImport />
               <ExportLink className="btn inline-flex items-center rounded-sm border border-line text-xs hover:bg-accent-soft" kind="expense-export">
@@ -229,8 +244,8 @@ function ExpensesPage() {
           </header>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="inline-flex rounded-lg border border-line bg-bg-elevated p-1" aria-label="报销查看方式">
-              <Button type="button" variant={view === "details" ? "default" : "ghost"} aria-pressed={view === "details"} onClick={() => { setView("details"); setSelected([]); }}>报销明细</Button>
-              <Button type="button" variant={view === "batches" ? "default" : "ghost"} aria-pressed={view === "batches"} onClick={() => { setView("batches"); setSelected([]); }}>收款批次</Button>
+              <Button type="button" variant={view === "details" ? "default" : "ghost"} aria-pressed={view === "details"} onClick={() => changeView("details")}>报销明细</Button>
+              <Button type="button" variant={view === "batches" ? "default" : "ghost"} aria-pressed={view === "batches"} onClick={() => changeView("batches")}>收款批次</Button>
             </div>
             {payout.undo && canEditExpense ? <Button type="button" variant="outline" size="sm" disabled={payout.busy} onClick={() => void payout.restoreLast()}>撤销上次批次操作</Button> : null}
           </div>
@@ -282,9 +297,15 @@ function ExpensesPage() {
             <Button type="button" variant="outline" size="sm" disabled={!pending.length} onClick={() => setSelected(pending.map((row) => row.id))}>全选待收款（{pending.length}笔）</Button>
             <span className="text-xs text-muted">选择当前筛选下全部未报销、未分批的费用，可跨页办理。</span>
           </div> : null}
-          {selected.length && view === "details" ? <section aria-label="报销选择操作" className="fixed inset-x-3 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-surface p-3 shadow-panel md:sticky md:inset-x-auto md:bottom-auto md:top-3">
-            <div><p className="text-sm font-semibold">已选 {batchRows.length} 笔 · ¥{money(batchTotal)}</p>{hiddenSelected > 0 ? <p className="mt-1 text-xs text-warn">其中 {hiddenSelected} 笔在当前筛选范围外。</p> : null}</div>
-            <div className="flex flex-wrap gap-2"><Button type="button" variant="ghost" size="sm" disabled={payout.busy} onClick={() => setSelected([])}>清空选择</Button><Button type="button" size="sm" disabled={!canEditExpense || payout.busy || payout.context === null} onClick={() => payout.open(selected)}>办理所选（{batchRows.length}笔）</Button></div>
+          {batchRows.length > 0 && view === "details" ? <section aria-label="报销选择操作" className="fixed inset-x-3 bottom-[calc(5rem+env(safe-area-inset-bottom))] z-30 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-accent/40 bg-surface p-3 shadow-panel md:sticky md:inset-x-auto md:bottom-auto md:top-3">
+            <div>
+              <p className="text-sm font-semibold">已选 {batchRows.length} 笔 · ¥{money(batchTotal)}</p>
+              {hiddenSelected > 0 ? <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs">
+                <span className="text-warn">其中 {hiddenSelected} 笔在当前筛选范围外。</span>
+                <button type="button" className="py-1 text-accent underline underline-offset-2" disabled={payout.busy} onClick={() => setSelected((ids) => ids.filter((id) => shownIds.has(id)))}>移除筛选外的选择</button>
+              </div> : null}
+            </div>
+            <div className="flex flex-wrap gap-2"><Button type="button" variant="ghost" size="sm" disabled={payout.busy} onClick={() => setSelected([])}>清空选择</Button><Button type="button" size="sm" disabled={!canEditExpense || payout.busy || payout.context === null} onClick={openSelectedPayout}>办理所选（{batchRows.length}笔）</Button></div>
           </section> : null}
           {payout.session ? <ExpensePayoutEditor key={payout.session.key} session={payout.session} canEdit={canEditExpense} busy={payout.busy} onClose={payout.close} onSave={payout.save} onDissolve={payout.dissolve} /> : null}
           {editing ? (

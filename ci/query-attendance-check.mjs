@@ -186,6 +186,62 @@ try {
   await pdf("person-wage", [names[0], "工资汇总", "2025年12月", "22.5"], [names[1], "身份证"]);
   for (const width of [1440, 375, 390]) {
     await page.setViewportSize({ width, height: 900 });
+    const details = page.getByRole("button", { name: "人员资料与证件影像" });
+    const copyCard = page.getByRole("button", { name: "复制银行卡号", exact: true });
+    assert.equal(await details.getAttribute("aria-expanded"), "false");
+    assert.equal(await copyCard.count(), 0);
+    await details.focus();
+    await page.keyboard.press("Enter");
+    assert.equal(await details.getAttribute("aria-expanded"), "true");
+    assert.ok(await copyCard.isVisible());
+    await page.getByLabel("查询姓名", { exact: true }).fill(names[1]);
+    assert.equal(await details.getAttribute("aria-expanded"), "false", "换人后收起上个人的资料");
+    await page.getByLabel("查询姓名", { exact: true }).fill(names[0]);
+    await page.getByRole("button", { name: "选择人员", exact: true }).click();
+    await page.getByRole("combobox", { name: "筛选班组", exact: true }).selectOption("乙组");
+    await page.getByRole("button", { name: "加选筛选结果", exact: true }).click();
+    assert.ok(await page.getByRole("button", { name: "打印工资条 2 张", exact: true }).isVisible());
+    await page.getByRole("combobox", { name: "筛选班组", exact: true }).selectOption("甲组");
+    await page.getByLabel("查找人员", { exact: true }).fill("不存在");
+    assert.ok(await page.getByRole("button", { name: "加选筛选结果", exact: true }).isDisabled());
+    assert.ok(await page.getByText("没有匹配的人员，可更换姓名或筛选条件。").isVisible());
+    assert.ok(await page.getByRole("button", { name: "打印工资条 2 张", exact: true }).isVisible());
+    await page.getByLabel("查找人员", { exact: true }).fill(names[1].slice(-1));
+    await page.getByRole("button", { name: "加选筛选结果", exact: true }).click();
+    const picked = await print("打印工资条 3 张");
+    for (const name of names.slice(0, 3)) assert.ok(picked.includes(`姓名:${name}`));
+    assert.ok(!picked.includes(`姓名:${names[3]}`));
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, `${width} 工资条筛选器横向溢出`);
+    await page.getByRole("button", { name: "清空全部已选", exact: true }).click();
+    assert.ok(await page.getByRole("button", { name: "打印工资条 0 张", exact: true }).isVisible());
+    await page.getByRole("button", { name: "选择人员", exact: true }).click();
+  }
+  report.push({ scenario: "wage-archive-disclosure-and-cross-filter-additive-slip-selection", widths: [1440, 375, 390], passed: true });
+  await range(2026, 11, 2026, 11);
+  await page.getByRole("button", { name: "选择人员", exact: true }).click();
+  await page.getByRole("checkbox", { name: names[1], exact: true }).check();
+  await range(2025, 12, 2025, 12);
+  const clearSlips = page.getByRole("button", { name: "清空全部已选", exact: true });
+  assert.ok(await clearSlips.isEnabled(), "当前月份没有可印工资条也可清空跨月已选");
+  assert.ok((await page.getByText(/找到 .* 人 · 已选/).innerText()).includes("已选 1 人 · 本次可打印 0 人"));
+  await page.getByLabel("查找人员", { exact: true }).fill(names[0]);
+  await page.getByRole("button", { name: "加选筛选结果", exact: true }).click();
+  assert.ok((await page.getByText(/找到 .* 人 · 已选/).innerText()).includes("另有 1 人不符合当前月份或打印条件"));
+  await page.getByLabel("查找人员", { exact: true }).fill("");
+  await range(2026, 11, 2026, 11);
+  for (const name of names.slice(0, 2)) assert.ok(await page.getByRole("checkbox", { name, exact: true }).isChecked());
+  await range(2025, 12, 2025, 12);
+  await page.getByRole("checkbox", { name: names[0], exact: true }).uncheck();
+  assert.ok((await page.getByText(/找到 .* 人 · 已选/).innerText()).includes("已选 1 人 · 本次可打印 0 人"));
+  await clearSlips.click();
+  await range(2026, 11, 2026, 11);
+  assert.equal(await page.getByRole("checkbox", { name: names[1], exact: true }).isChecked(), false);
+  assert.ok(await page.getByRole("button", { name: "打印工资条 0 张", exact: true }).isVisible());
+  await page.getByRole("button", { name: "选择人员", exact: true }).click();
+  report.push({ scenario: "preserve-out-of-range-selection-and-clear-across-months", passed: true });
+
+  for (const width of [1440, 375, 390]) {
+    await page.setViewportSize({ width, height: 900 });
     for (const scope of ["person", "team"]) for (const content of ["attendance", "wage"]) {
       await page.getByLabel("查询方式", { exact: true }).selectOption(scope);
       await page.getByLabel("查询内容", { exact: true }).selectOption(content);
@@ -370,6 +426,7 @@ try {
   await readPage.getByRole("button", { name: "打印查询结果", exact: true }).click();
   await readPage.waitForFunction(() => window.__printed);
   await readPage.getByLabel("查询内容", { exact: true }).selectOption("wage");
+  await readPage.getByRole("button", { name: "人员资料与证件影像" }).click();
   assert.equal(await readPage.locator('input[type="file"]').count(), 0, "只读查询不能上传影像");
   const dropAreas = readPage.locator("main div.rounded-lg.border-dashed");
   assert.equal(await dropAreas.count(), 2, "银行/IC拖放区域必须实际被覆盖");

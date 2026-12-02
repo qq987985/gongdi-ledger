@@ -197,6 +197,43 @@ try {
     return ledger();
   }
   let before = await load();
+  const register = page.getByRole("button", { name: /^登记收款/ });
+  async function pickedIds() {
+    const members = modal().getByTestId("expense-payout-members");
+    await members.waitFor();
+    return members.locator("[data-expense-id]").evaluateAll((items) => items.map((item) => item.dataset.expenseId).sort());
+  }
+  for (const width of [1440, 375, 390]) {
+    await page.setViewportSize({ width, height: width === 375 ? 667 : 900 });
+    const check = (name) => page.getByRole("checkbox", { name: `选择 ${name}`, exact: true }).check();
+    const search = page.getByRole("textbox", { name: "搜索报销", exact: true });
+    await check("新材料甲"); await check("新运费乙");
+    await details();
+    await register.click();
+    assert.deepEqual(await pickedIds(), ["n1", "n2"], "重复点明细后，页头登记仍应带入所选的两笔");
+    await closeModal(); await clearSelection();
+    await check("旧批甲材料");
+    await search.fill("新材料甲");
+    await check("新材料甲"); await register.click();
+    await page.getByText(/所选记录属于不同批次/).first().waitFor();
+    assert.equal(await modal().count(), 0, "混选旧批和未分批不可进入新收款");
+    await page.screenshot({ path: `${out}/filter-selection-${width}.png` });
+    await page.getByRole("button", { name: "移除筛选外的选择", exact: true }).click();
+    await register.click();
+    assert.deepEqual(await pickedIds(), ["n1"], "只登记仍在筛选内的已选费用");
+    await closeModal(); await clearSelection();
+    await search.fill("旧批甲材料"); await check("旧批甲材料"); await register.click();
+    assert.deepEqual(await pickedIds(), ["a1", "a2"], "从筛选的一笔打开旧批，应核对整批");
+    await closeModal();
+    await batches(); await details();
+    await register.click();
+    assert.deepEqual(await pickedIds(), [], "切换视图后页头可从空清单开始");
+    await closeModal(); await search.fill("");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false);
+  }
+  assert.deepEqual(await ledger(), before, "选择、筛选、打开和关闭不能写入费用或批次");
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  report.push({ scenario: "header-opens-current-selection-and-filtered-selection-can-be-trimmed", passed: true });
   atomicPair = ["n1", "n0"];
   await selectNames(["新材料甲", "零金额核对"]);
   assert.equal(await modal().getByLabel("收款人", { exact: true }).isVisible(), false, "待收款可先不填收款资料");
@@ -437,11 +474,20 @@ try {
   await page.getByRole("button", { name: "新增报销", exact: true }).click();
   await expenseEditor.getByLabel("项目 *", { exact: true }).fill("合成新增");
   await amount.fill("33.30"); await saveDetail();
-  await persisted((data) => data.expenses.some((row) => row.name === "合成新增" && row.amount === 33.3));
+  const added = await persisted((data) => data.expenses.some((row) => row.name === "合成新增" && row.amount === 33.3));
+  const addedId = added.expenses.find((row) => row.name === "合成新增").id;
   await saveDetail(); await closeDetail();
+  const exported = await ctx.request.get(await page.getByRole("link", { name: "导出全部报销", exact: true }).getAttribute("href"));
+  assert.equal(exported.status(), 200);
+  const exportedExpenses = await exported.body();
+  const newExpense = page.getByRole("checkbox", { name: "选择 合成新增", exact: true });
+  await newExpense.check();
   await page.getByRole("button", { name: "撤销新增报销", exact: true }).click();
   current = await persisted((data) => data.expenses.length === before.expenses.length);
   assert.deepEqual(current.expenses, before.expenses);
+  assert.equal(await page.getByText(/已勾选 \d+ 笔，打印时只用勾选的/).count(), 0);
+  const unpaidCount = before.expenses.filter((row) => row.status === "未报销").length;
+  assert.ok(await page.getByRole("button", { name: `打印报销单（${unpaidCount}）`, exact: true }).isVisible(), "勾选的最后一笔消失后，打印应恢复为当前筛选");
   await editDetail("旧批甲材料"); await amount.fill(""); await saveDetail();
   assert.equal((await ledger()).expenses.find((row) => row.id === "a1").amount, 100);
   await amount.fill("0"); await saveDetail(); await closeDetail();
@@ -451,6 +497,14 @@ try {
   current = await persisted((data) => data.expenses.find((row) => row.id === "a1").amount === 100);
   assert.deepEqual(current.expenses, before.expenses);
   report.push({ scenario: "detail-add-edit-noop-blank-and-zero-then-undo", passed: true });
+
+  await page.locator('input[type="file"][accept=".xlsx,.xls"]').setInputFiles({ name: "合成报销导出.xlsx", mimeType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", buffer: exportedExpenses });
+  await page.getByRole("button", { name: "确认导入", exact: true }).click();
+  await persisted((data) => data.expenses.some((row) => row.id === addedId && row.name === "合成新增"), "导回的报销应使用原记录编号");
+  await newExpense.waitFor();
+  assert.equal(await newExpense.isChecked(), false, "重新导入同一记录编号不应恢复旧勾选");
+  assert.equal(await page.getByLabel("报销选择操作").count(), 0);
+  report.push({ scenario: "undo-last-selected-expense-restores-print-scope-and-reimport-stays-unselected", passed: true });
 
   // 三笔原本共用同一张真实文件，选择其中两笔换新；逐笔检查原文件和关系可恢复。
   const sharedIds = ["n1", "n2", "n0"], oldVoucher = "common-purchase";
@@ -669,9 +723,10 @@ try {
   readPage.on("pageerror", (error) => errors.push(error.message));
   readPage.on("request", (request) => { if (["PUT", "POST", "DELETE"].includes(request.method()) && /\/api\/(ledger|doc)(\?|$)/.test(request.url())) readonlyWrites++; });
   await readPage.goto("/expenses", { waitUntil: "networkidle" });
-  const register = readPage.getByRole("button", { name: "登记收款", exact: true });
-  assert.ok(await register.count() === 0 || await register.isDisabled(), "只读不能登记收款");
+  const readonlyRegister = readPage.getByRole("button", { name: /^登记收款/ });
+  assert.ok(await readonlyRegister.count() === 0 || await readonlyRegister.isDisabled(), "只读不能登记收款");
   await readPage.getByRole("checkbox", { name: "选择 新材料甲", exact: true }).check();
+  assert.ok(await readonlyRegister.count() === 0 || await readonlyRegister.isDisabled(), "只读选择明细后仍不能登记收款");
   assert.equal(await readPage.getByRole("button", { name: /删除所选/ }).count(), 0, "只读勾选可打单但不能看到删除操作");
   await readPage.getByRole("button", { name: "收款批次", exact: true }).click();
   await readPage.locator('[data-payout-id="old-a"]').getByRole("button", { name: "查看批次", exact: true }).click();

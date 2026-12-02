@@ -1,4 +1,6 @@
 import * as React from "react";
+import { ChevronLeft, ChevronRight } from "lucide-react";
+import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 
 const PREFIX = "ledger-colw:";
@@ -41,6 +43,10 @@ export function usePager<T>(id: string, list: T[], resetKey?: unknown): Pager<T>
   const total = list.length;
   const pages = Math.max(1, Math.ceil(total / size) || 1);
   const p = Math.min(Math.max(1, page), pages);
+  // 尾页被删后记住实际页码，后续新增记录时不跳回旧尾页。
+  React.useEffect(() => {
+    if (page > pages) setPage((current) => Math.min(current, pages));
+  }, [page, pages]);
   return { size, setSize: changeSize, page: p, setPage, pages, rows: list.slice((p - 1) * size, p * size), total };
 }
 
@@ -59,12 +65,20 @@ export function PageBar({
   pages: number;
   total: number;
 }) {
+  const [target, setTarget] = React.useState(String(page));
+  React.useEffect(() => setTarget(String(page)), [page, pages, size]);
+  const first = (page - 1) * size + 1;
+  const last = Math.min(page * size, total);
+  function jump(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const n = Number(target);
+    if (Number.isInteger(n) && n >= 1 && n <= pages) onPage(n);
+  }
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-line bg-surface px-3 py-2">
-      <label className="flex items-center gap-1.5 text-sm">
-        <span className="text-xs text-muted">每页</span>
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 rounded-xl border border-line bg-surface px-3 py-2">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <select
-          className="field-select w-auto min-w-[7rem]"
+          className="field-select w-auto"
           value={size}
           onChange={(e) => onSize(Number(e.target.value))}
           aria-label="每页条数"
@@ -73,19 +87,25 @@ export function PageBar({
             <option value={n} key={n}>{`${n} 条/页`}</option>
           ))}
         </select>
-      </label>
-      <div className="flex flex-wrap items-center gap-2">
-        <span className="text-xs tabular-nums text-muted">共 {total} 条</span>
-        <button type="button" className="btn" disabled={page <= 1} onClick={() => onPage(Math.max(1, page - 1))}>
-          上一页
-        </button>
         <span className="text-xs tabular-nums text-muted">
-          {page} / {Math.max(1, pages)}
+          {pages > 1 ? `第 ${first}–${last} 条，共 ${total} 条` : `共 ${total} 条`}
         </span>
-        <button type="button" className="btn" disabled={page >= pages} onClick={() => onPage(page + 1)}>
-          下一页
-        </button>
       </div>
+      {pages > 1 ? (
+        <form onSubmit={jump} className="flex flex-wrap items-center gap-1.5">
+          <Button type="button" variant="outline" size="icon" aria-label="上一页" title="上一页" disabled={page <= 1} onClick={() => onPage(page - 1)}>
+            <ChevronLeft className="size-4" />
+          </Button>
+          <input type="number" inputMode="numeric" aria-label="跳转页码" min={1} max={pages} step={1} required value={target}
+            onChange={(e) => setTarget(e.target.value)} onFocus={(e) => e.currentTarget.select()}
+            className="h-10 w-16 rounded-md border border-line bg-surface text-center text-sm tabular-nums focus-visible:outline-accent" />
+          <span className="text-xs tabular-nums text-muted">/ {pages} 页</span>
+          <Button type="submit" variant="ghost" size="sm">跳转</Button>
+          <Button type="button" variant="outline" size="icon" aria-label="下一页" title="下一页" disabled={page >= pages} onClick={() => onPage(page + 1)}>
+            <ChevronRight className="size-4" />
+          </Button>
+        </form>
+      ) : null}
     </div>
   );
 }
@@ -172,6 +192,13 @@ export function WideTable({
   pager?: Pager<unknown>;
 }) {
   const ref = React.useRef<HTMLDivElement>(null);
+  const top = React.useRef<HTMLDivElement>(null);
+  function returnToTop() {
+    requestAnimationFrame(() => {
+      top.current?.focus({ preventScroll: true });
+      top.current?.scrollIntoView({ block: "start" });
+    });
+  }
   React.useEffect(() => {
     const node = ref.current;
     if (!node) return;
@@ -227,7 +254,9 @@ export function WideTable({
   return (
     <div className="space-y-2">
       {pager ? (
-        <PageBar size={pager.size} onSize={pager.setSize} page={pager.page} onPage={pager.setPage} pages={pager.pages} total={pager.total} />
+        <div ref={top} tabIndex={-1} className="scroll-mt-20 focus:outline-none" role="group" aria-label="表格上方分页">
+          <PageBar size={pager.size} onSize={pager.setSize} page={pager.page} onPage={pager.setPage} pages={pager.pages} total={pager.total} />
+        </div>
       ) : null}
       <p className="mb-1 hidden text-[11px] text-muted md:block">
         底部左右滑动；拖表头右边线调列宽，双击收至最窄。调完会记住。
@@ -238,8 +267,11 @@ export function WideTable({
       <div ref={ref} tabIndex={0} role="region" aria-label="数据表格，可左右滚动" className={cn("wide-scroll overflow-x-scroll rounded-xl border border-line bg-surface focus-visible:outline-2 focus-visible:outline-accent", className)}>
         {children}
       </div>
-      {pager ? (
-        <PageBar size={pager.size} onSize={pager.setSize} page={pager.page} onPage={pager.setPage} pages={pager.pages} total={pager.total} />
+      {pager && pager.pages > 1 ? (
+        <div role="group" aria-label="表格下方分页">
+          <PageBar size={pager.size} onSize={(n) => { pager.setSize(n); returnToTop(); }}
+            page={pager.page} onPage={(n) => { pager.setPage(n); returnToTop(); }} pages={pager.pages} total={pager.total} />
+        </div>
       ) : null}
     </div>
   );
