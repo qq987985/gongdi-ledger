@@ -3,11 +3,13 @@ import { LogOut, Menu, X } from "lucide-react";
 import { toast } from "sonner";
 import { Link, Outlet, useRouterState } from "@tanstack/react-router";
 import { cn } from "~/lib/utils";
-import { authOp, authStatus, gateUnlocked, lockGate } from "~/lib/auth";
+import { authStatus, gateUnlocked, lockGate } from "~/lib/auth";
 import { can, NAV_PERM, setLivePerms, subscribePerms } from "~/lib/perms";
 import { useApp } from "~/lib/store";
 import { setNasEnabled } from "~/lib/nas-flag";
 import { bindBookRequest } from "~/lib/book-request";
+import { confirmLeaveUnsaved } from "~/lib/unsaved";
+import { useUnsavedNavigation } from "./unsaved-guard";
 import { APP_NAME, NAV, TABS } from "./shell/nav";
 import { Brand, NavLink } from "./shell/brand";
 import { BookSwitcher } from "./shell/book-switcher";
@@ -30,6 +32,7 @@ function WhoCard({ who }: { who: { name: string; username: string; role: string 
 }
 
 export function AppShell() {
+  useUnsavedNavigation();
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const year = useApp((s) => s.year);
   const uiStyle = useApp((s) => s.uiStyle);
@@ -44,13 +47,14 @@ export function AppShell() {
   }, [uiStyle]);
   const [open, setOpen] = React.useState(false);
   const [unlocked, setUnlocked] = React.useState(() => !accessHash);
-  const [gate, setGate] = React.useState<"boot" | "unavailable" | "setup" | "login" | "nobook" | "broken" | "app">("boot");
+  const [gate, setGate] = React.useState<"boot" | "unavailable" | "bookUnavailable" | "setup" | "login" | "nobook" | "broken" | "app">("boot");
+  const [loggingOut, setLoggingOut] = React.useState(false);
   const [acct, setAcct] = React.useState("");
   const [who, setWho] = React.useState<{ name: string; username: string; role: string } | null>(null);
   const [, setPermTick] = React.useState(0);
   const refreshAttempt = React.useRef(0);
   React.useEffect(() => subscribePerms(() => setPermTick((n) => n + 1)), []);
-  async function refreshGate() {
+  async function refreshGate(retryBook = false) {
     const attempt = ++refreshAttempt.current;
     const stale = () => attempt !== refreshAttempt.current;
     setGate("boot");
@@ -86,8 +90,13 @@ export function AppShell() {
         if (stale()) return;
         sync.resumeNasSync();
         // 开机/登录后首次 seed 的唯一调用点，必须在身份、权限和缓存归属确认之后。
-        await sync.pullNasLedger({ seed: cacheOwner !== "changed" });
+        await sync.pullNasLedger({ seed: !retryBook && cacheOwner !== "changed" });
         if (stale()) return;
+        if (retryBook && !sync.currentPullApplied()) {
+          setLivePerms([]);
+          setGate("bookUnavailable");
+          return;
+        }
         setGate("app");
       }
       if (!s.persist || (s.user && s.bookId && !s.broken && !s.needSetup)) {
@@ -100,11 +109,14 @@ export function AppShell() {
     } catch {
       if (stale()) return;
       setLivePerms([]);
-      setGate("unavailable");
+      setGate(retryBook ? "bookUnavailable" : "unavailable");
     }
   }
   React.useEffect(() => {
+    const onBookUnavailable = () => setGate("bookUnavailable");
+    window.addEventListener("gongdi-book-unavailable", onBookUnavailable);
     refreshGate();
+    return () => window.removeEventListener("gongdi-book-unavailable", onBookUnavailable);
   }, []);
   React.useEffect(() => {
     setUnlocked(!accessHash || gateUnlocked(accessHash));
@@ -112,11 +124,36 @@ export function AppShell() {
   React.useEffect(() => {
     setOpen(false);
   }, [pathname]);
+  const logout = async () => {
+    if (loggingOut || !confirmLeaveUnsaved("退出登录将关闭当前编辑页面")) return;
+    if (acct) {
+      setLoggingOut(true);
+      try {
+        const m = await import("~/lib/nas-sync");
+        if (!await m.logoutNasAccount()) return;
+        refreshAttempt.current += 1;
+        m.dropLocalLedger("退出登录");
+        bindBookRequest("", "");
+        setGate("login");
+        lockGate();
+        toast.success("已退出登录");
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "退出登录失败，请重试。");
+      } finally {
+        setLoggingOut(false);
+      }
+      return;
+    }
+    lockGate();
+    setUnlocked(false);
+    toast.success("已退出登录");
+  };
   if (gate === "boot") return <div className="flex min-h-screen items-center justify-center bg-bg text-sm text-muted">加载中…</div>;
-  if (gate === "unavailable") return (
+  if (gate === "unavailable" || gate === "bookUnavailable") return (
     <div className="flex min-h-screen flex-col items-center justify-center gap-4 bg-bg px-4 text-center text-sm text-muted">
-      <p role="alert">暂时无法确认登录状态，请检查网络后重试。</p>
-      <button type="button" className="rounded-lg border border-line-strong bg-surface px-4 py-2 text-ink" onClick={() => void refreshGate()}>重新连接</button>
+      <p role="alert">{gate === "bookUnavailable" ? "台账操作已提交，当前台账尚未加载。请重新连接后再编辑。" : "暂时无法确认登录状态，请检查网络后重试。"}</p>
+      <button type="button" disabled={loggingOut} className="rounded-lg border border-line-strong bg-surface px-4 py-2 text-ink" onClick={() => void refreshGate(gate === "bookUnavailable")}>重新连接</button>
+      {gate === "bookUnavailable" && acct && <button type="button" disabled={loggingOut} onClick={logout}>退出登录</button>}
     </div>
   );
   if (gate === "broken") return <BrokenAccountsScreen />;
@@ -133,33 +170,8 @@ export function AppShell() {
     return !p || can(p);
   });
   const tabHit = visTabs.some((t) => (t.to === "/" ? pathname === "/" : pathname === t.to || pathname.startsWith(t.to)));
-  const logout = () => {
-    if (acct) {
-      refreshAttempt.current += 1;
-      void import("~/lib/nas-sync").then(async (m) => {
-        m.pauseNasSync();
-        try {
-          await authOp("logout");
-          lockGate();
-          // 退出登录就把本机这份台账清掉：下一个在这台机器上登录的账号
-          // 不能看到上一个账号的人员/工资数字（A 组报告第 30 项）
-          m.dropLocalLedger("退出登录");
-          bindBookRequest("", "");
-          setGate("login");
-          toast.success("已退出登录");
-        } catch (error) {
-          m.resumeNasSync();
-          toast.error(error instanceof Error ? error.message : "退出登录失败，请重试。");
-        }
-      });
-      return;
-    }
-    lockGate();
-    setUnlocked(false);
-    toast.success("已退出登录");
-  };
   return (
-    <div className={cn("app-bg min-h-screen min-h-dvh overflow-x-hidden text-ink", uiStyle === "classic" && "theme-classic", uiStyle === "apple" && "theme-apple", uiStyle === "movie" && "theme-movie")}>
+    <div inert={loggingOut} className={cn("app-bg min-h-screen min-h-dvh overflow-x-hidden text-ink", uiStyle === "classic" && "theme-classic", uiStyle === "apple" && "theme-apple", uiStyle === "movie" && "theme-movie")}>
       <div className={uiStyle === "classic" ? "mx-auto flex max-w-7xl" : "flex"}>
         {uiStyle === "classic" ? (
           /* 经典：原版宽侧栏 */

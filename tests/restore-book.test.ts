@@ -494,7 +494,8 @@ test("恢复核查：整本导入必须解析合同（否则按备份恢复会�
   // 合同导入弹窗也走同一个去重键实现，别再各写一份
   assert.match(comp, /const merged = mergeContracts\(keep, keepE, contracts, entries\);/, "合同导入的「增加」合并要走 mergeContracts（去重键唯一实现）");
   const lib = await read("src/lib/excel/contracts.ts");
-  assert.match(lib, /export function contractKey\(/, "去重键唯一实现 contractKey 必须在 excel/contracts.ts");
+  assert.match(lib, /export \{ contractKey \}/, "Excel 合同入口继续导出与手工录入共用的业务键");
+  assert.match(await read("src/lib/contracts.ts"), /export function contractKey\(/);
 });
 
 test("恢复入口：FAQ 与使用说明书都必须写到「从备份恢复」这一条路", async () => {

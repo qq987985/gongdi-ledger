@@ -47,7 +47,7 @@ export function filterExpenses(list: Expense[], f: ExpenseFilters): Expense[] {
       ].some((x) => (x || "").includes(s)),
     );
   }
-  return rows.slice().sort((a, b) => (a.date || "").localeCompare(b.date || "") || a.id.localeCompare(b.id));
+  return rows.slice().sort((a, b) => (a.date || "").localeCompare(b.date || "") || String(a.id ?? "").localeCompare(String(b.id ?? "")));
 }
 
 export interface ExpenseTotals {

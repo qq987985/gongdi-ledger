@@ -1,7 +1,7 @@
 import { createFileRoute } from "@tanstack/react-router";
 import { gzipSync } from "node:zlib";
 import { persistOn } from "~/lib/paths.server";
-import { ledgerRevisionValue, ledgerUnreadable, readLedger, writeLedgerEx } from "~/lib/nas-fs.server";
+import { ledgerUnreadable, readLedgerWithRevision, writeLedgerEx } from "~/lib/nas-fs.server";
 import { ledgerPayloadSummary, validateLedgerPayload } from "~/lib/ledger-schema.server";
 import { logServer } from "~/lib/log.server";
 import { withTenant } from "~/lib/accounts.server";
@@ -34,7 +34,7 @@ const CORRUPT_MSG = "服务器上的台账文件读取失败，已拒绝读写�
 /** JSON 响应：客户端接受 gzip 就压（LEDGER_GZIP=off 时一律不压）；压缩自身失败也退回未压缩 */
 function jsonResponse(body: unknown, init: { acceptEncoding: string | null; status?: number }): Response {
   const bytes = Buffer.from(JSON.stringify(body), "utf8");
-  const headers = new Headers({ "content-type": "application/json; charset=utf-8", vary: "Accept-Encoding" });
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8", vary: "Accept-Encoding", "cache-control": "no-store" });
   const status = init.status ?? 200;
   if (ledgerGzipEnabled() && acceptsGzip(init.acceptEncoding)) {
     try {
@@ -60,11 +60,11 @@ export const Route = createFileRoute("/api/ledger")({
         return withTenant(
           request,
           async () => {
-            const data = await readLedger();
+            const { data, revision } = await readLedgerWithRevision();
             // 文件坏了不能返回「空台账」——客户端会拿本机（可能也是空）状态把服务器上的数据覆盖掉
             if (ledgerUnreadable(data)) return Response.json({ error: CORRUPT_MSG, corrupt: true }, { status: 503 });
             const response = jsonResponse({ persist: true, ...data }, { acceptEncoding });
-            response.headers.set("X-Ledger-Revision", ledgerRevisionValue(data));
+            response.headers.set("X-Ledger-Revision", revision);
             return response;
           },
           "people.view",
@@ -139,10 +139,7 @@ export const Route = createFileRoute("/api/ledger")({
               return Response.json({ error: bad, invalid: true }, { status: 400 });
             }
             const expected = request.headers.get("if-match");
-            // A2（1.8.14）：写成功后用**服务端读视图**的版本号当响应头（与 GET / CAS 同源）。
-            // 原来这里算的是 `ledgerRevisionValue(body)`（请求体的 hash），而 readLedger() 会补合同扫描件名
-            // 等只在视图里的字段 → 客户端存下的基准对不上，下一次保存必然假冲突 409，弹窗还诱导
-            // 用户点「以本机覆盖」（真丢别人的改动）。
+            // 与 GET 和 CAS 同源，不能直接对客户端请求体取摘要。
             const { result, revision } = await writeLedgerEx(body, expected === null ? undefined : expected);
             if (result === "unreadable") {
               await logServer("error", "拒绝覆盖损坏的台账文件", {});

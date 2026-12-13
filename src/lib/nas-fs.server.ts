@@ -10,6 +10,7 @@ import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { logServer } from "./log.server";
 import { reconcileContractScans } from "./assets.server";
+import { normalizeLedgerNumbers } from "./ledger-numbers";
 import {
   atomicWriteFile,
   bookRoot,
@@ -39,7 +40,8 @@ export function ledgerUnreadable(data: LedgerRead): boolean {
   return Boolean(data.unreadable);
 }
 
-export async function readLedger(): Promise<LedgerRead> {
+/** 读取台账本身。外部文件目录的变化不代表有人改写了台账。 */
+export async function readStoredLedger(): Promise<LedgerRead> {
   if (!persistOn()) return { empty: true };
   await ensureDirs();
   const p = ledgerPath();
@@ -52,17 +54,29 @@ export async function readLedger(): Promise<LedgerRead> {
     await logServer("error", "台账文件读取失败", { path: p, error: String(err) });
     return { unreadable: true };
   }
-  if (!raw || typeof raw !== "object") {
-    await logServer("error", "台账文件内容不是对象", { path: p });
+  if (!raw || typeof raw !== "object" || Array.isArray(raw) ||
+      ("empty" in raw && raw.empty) || ("unreadable" in raw && raw.unreadable)) {
+    await logServer("error", "台账文件结构异常或含有保留的状态标记", { path: p });
     return { unreadable: true };
   }
-  // 合同扫描件补名：只补「读出来的视图」，不回写——读路径写盘会绕过写队列和 CAS，覆盖并发保存
-  // （历史上就出过读路径写回旧快照、把并发 PUT 的新数据盖掉的事）。补出来的值由客户端下次保存落盘。
-  await reconcileContractScans(raw as { contracts?: { id?: string; name?: string; scanFileName?: string }[] });
   // A3（1.8.14）：旧字段 accessHash 不再出现在读视图里（它的历史效力见 dropLegacyAccessHash）。
   // 只删内存视图，不回写文件；老文件在下一次保存时被清理掉。
   if ("accessHash" in raw) delete (raw as Record<string, unknown>).accessHash;
-  return raw as LedgerRead;
+  return normalizeLedgerNumbers(raw as LedgerRead);
+}
+
+/** 扫描件补名只用于展示，始终在获取修订号之后进行，读路径不写盘。 */
+export async function readLedgerWithRevision() {
+  const data = await readStoredLedger();
+  const revision = ledgerUnreadable(data) ? "unreadable" : ledgerRevisionValue(data);
+  await reconcileContractScans(data);
+  return { data, revision };
+}
+
+export async function readLedger(): Promise<LedgerRead> {
+  const data = await readStoredLedger();
+  await reconcileContractScans(data);
+  return data;
 }
 
 export function ledgerRevisionOf(data: unknown): string {
@@ -79,7 +93,7 @@ export function ledgerRevisionValue(data: LedgerRead): string {
 }
 
 export async function ledgerRevision(): Promise<string> {
-  const data = await readLedger();
+  const data = await readStoredLedger();
   // 损坏时不返回任何可用版本号：任何 expectedRevision 都对不上，写入会被拒
   return ledgerUnreadable(data) ? "unreadable" : ledgerRevisionValue(data);
 }
@@ -118,7 +132,7 @@ async function writeLedgerNow(
   if (!persistOn()) return { result: "ok", revision: "" };
   await ensureDirs();
   // 一次读取同时用于「坏文件保护」和「CAS 比对」，避免读写之间再插入一次读
-  const cur = await readLedger();
+  const cur = await readStoredLedger();
   if (ledgerUnreadable(cur)) return { result: "unreadable", revision: "" };
   if (expectedRevision !== undefined && ledgerRevisionValue(cur) !== expectedRevision)
     return { result: "conflict", revision: "" };
@@ -136,12 +150,8 @@ async function writeLedgerNow(
     await logServer("error", "台账写入失败", { path: p, error: String(err) });
     throw err;
   }
-  // A2（1.8.14）：版本号必须与 GET / CAS 同源 —— 都用**服务端读视图**。
-  // 原来 PUT 响应头是拿请求体算的（`ledgerRevisionValue(body)`），而 readLedger() 会补合同扫描件名
-  // 等只在视图里的字段 → 客户端存下的基准永远对不上，下一次保存必然假冲突 409，弹窗还诱导用户
-  // 「以本机覆盖」（真丢别人的改动）。写完后在同一个串行队列里再读一次、按同一口径算，客户端拿到的
-  // 头就一定等于它随后 GET 到的头。
-  const after = await readLedger();
+  // 写队列内重读，和 GET、CAS 使用同一份规范化台账，排除请求体差异和扫描件自动补名。
+  const after = await readStoredLedger();
   return { result: "ok", revision: ledgerUnreadable(after) ? "" : ledgerRevisionValue(after) };
 }
 

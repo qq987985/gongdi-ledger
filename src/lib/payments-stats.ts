@@ -284,7 +284,7 @@ export interface DetailSection {
 function byDateThenId(a: Payment, b: Payment): number {
   if (!a.date && b.date) return 1;
   if (a.date && !b.date) return -1;
-  return (a.date || "").localeCompare(b.date || "") || a.id.localeCompare(b.id);
+  return (a.date || "").localeCompare(b.date || "") || String(a.id ?? "").localeCompare(String(b.id ?? ""));
 }
 
 /**

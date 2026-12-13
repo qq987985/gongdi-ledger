@@ -194,6 +194,32 @@ test("B17 集成：改合同金额 / 报销金额 → 前后值", async () => {
   );
 });
 
+test("合同按 ID 修改，同键冲突保留原记录，项目号或名称里的分隔符可以区分", () => {
+  const first = contract({ id: "first", code: "A|B", name: "C" });
+  const duplicate = { ...first, id: "legacy" };
+  seed({ contracts: [first, duplicate] });
+  const { upsertContract } = useApp.getState();
+  const changed = { ...duplicate, contractAmount: 850 };
+  assert.equal(upsertContract(changed), true);
+  assert.equal(upsertContract({ ...first, id: "new" }), false);
+  const distinct = { ...first, id: "distinct", code: "A", name: "B|C" };
+  assert.equal(upsertContract(distinct), true);
+  assert.equal(upsertContract({ ...first, id: distinct.id }), false);
+  assert.deepEqual(useApp.getState().contracts, [first, changed, distinct]);
+  assert.equal(upsertContract({ ...first, id: "spaces", code: " A|B ", name: " C " }), false);
+  assert.equal(upsertContract({ ...first, id: "blank-code", code: "", name: "待编号项目" }), true);
+  assert.equal(upsertContract({ ...first, id: "blank-code-copy", code: " ", name: "待编号项目 " }), false);
+});
+
+test("月表保存保留已有行编号，并给新增行分配独立编号", () => {
+  const old = attendance();
+  seed({ attendance: [old] });
+  useApp.getState().saveAttendanceMonth(old.year, old.month, [old, { name: old.name, days: 1 }]);
+  const [kept, added] = useApp.getState().attendance;
+  assert.equal(kept.id, old.id);
+  assert.ok(added.id && added.id !== old.id);
+});
+
 test("保存购买凭证一次写入选中行，普通编辑保留历史收款字段，重复保存保留撤销", () => {
   const original = expense({ id: "a", status: "已报销", payoutId: "旧批", reimbursedAt: "", payoutDate: "" });
   const peer = expense({ id: "b", voucherId: "旧凭证", voucherFileName: "旧.pdf" });
@@ -205,7 +231,7 @@ test("保存购买凭证一次写入选中行，普通编辑保留历史收款�
     const saved = useApp.getState().upsertExpense({
       ...original, status: "未报销", payoutId: "", reimbursedAt: "2026-11-29", amount: 0,
       voucherId: "新凭证", voucherFileName: "新.pdf",
-    }, { expected: original, voucherPeers: [peer] });
+    }, { expected: { ...original }, voucherPeers: [{ ...peer }] }); // 同册重新读取后内容不变，引用已变
     assert.ok(saved);
     assert.equal(saved.amount, 0);
     assert.equal(saved.status, "已报销"); assert.equal(saved.payoutId, "旧批"); assert.equal(saved.reimbursedAt, "");
@@ -214,6 +240,18 @@ test("保存购买凭证一次写入选中行，普通编辑保留历史收款�
     assert.equal(useApp.getState().upsertExpense(saved, { expected: saved, voucherPeers: [] }), saved);
     assert.equal(updates.length, 1, "重复保存不得生成一条覆盖原撤销操作的改动");
   } finally { stop(); }
+});
+
+test("旧费用缺号或跨年重号时整批拒绝删除，正常的记录仍可单独操作", () => {
+  const valid = expense({ id: "normal" });
+  const rows = [valid, expense({ id: "dup", year: 2026 }), expense({ id: "dup", year: 2025 }), expense({ id: "  " })];
+  seed({ expenses: rows });
+  for (const id of ["dup", "  ", "", "gone", "normal"]) {
+    assert.equal(useApp.getState().removeExpenses([valid.id, id]), false);
+    assert.equal(useApp.getState().expenses, rows);
+  }
+  assert.equal(useApp.getState().removeExpenses([valid.id]), true);
+  assert.deepEqual(useApp.getState().expenses, rows.slice(1));
 });
 
 test("慢速购买凭证传完后若选中行有变化、被删除，或新增编号已占用，整次拒绝", () => {

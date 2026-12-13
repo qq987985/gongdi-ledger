@@ -16,10 +16,10 @@ import { useApp } from "~/lib/store";
 import { derivedYears } from "~/lib/dates";
 import { parseOtRule, wageLabel } from "~/lib/wage";
 import { buildQueryResults, buildQuerySlips, queryAvailableDates, queryPrintResults, queryMonthRange, queryTeamResults, type QueryContent, type QueryMonthRef, type QuerySlip } from "~/lib/query-data";
-import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { ledgerDraftIdentitySnapshot, ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { groupBuckets } from "~/lib/buckets";
 // 收款人判定（receiverOf / isProxyReceiver）与姓名比较键（nameKey / ownerKey）都只有一处实现
-import { isProxyReceiver, nameKey, receiverOf } from "~/lib/payments-stats";
+import { isProxyReceiver, nameKey, ownerKey, receiverOf } from "~/lib/payments-stats";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { overAgeLabel } from "~/lib/idcard";
@@ -156,7 +156,7 @@ function PayslipSheets({
                       <tr key={`${x.date}-${i}`}>
                         <td className="border border-black px-1 py-1">{x.date}</td>
                         <td className="border border-black px-1 py-1">{money(x.amount)}</td>
-                        <td className="border border-black px-1 py-1">{receiverOf(x) === nameKey(s.person.name) ? "本人" : `${receiverOf(x)}代收`}</td>
+                        <td className="border border-black px-1 py-1">{!isProxyReceiver(x) ? "本人" : ownerKey(x) === nameKey(s.person.name) ? `${receiverOf(x)}代收` : `代${ownerKey(x)}收`}</td>
                         <td className="border border-black px-1 py-1">{x.source}</td>
                         <td className="border border-black px-1 py-1 text-left">{x.remark}</td>
                       </tr>
@@ -205,10 +205,9 @@ function PayslipSheets({
 
 function QueryPage() {
   const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
-  const lastIdentity = React.useRef(identity);
-  if (identity !== null) lastIdentity.current = identity;
+  const draftIdentity = React.useSyncExternalStore(subscribeLedgerContext, ledgerDraftIdentitySnapshot, () => 0);
   // 同册刷新期间保留输入。确认切到另一册后，姓名、日期和已选工资条必须一并清空。
-  return <QueryForm key={lastIdentity.current || "pending"} identity={identity} />;
+  return <QueryForm key={draftIdentity} identity={identity} />;
 }
 
 function QueryForm({ identity }: { identity: string | null }) {
@@ -224,6 +223,12 @@ function QueryForm({ identity }: { identity: string | null }) {
   const [name, setName] = React.useState("");
   const [selectedId, setSelectedId] = React.useState("");
   const [printIds, setPrintIds] = React.useState<string[]>([]);
+  // 跨月份保留仍在花名册里的人。切册读取期间不拿暂时的空列表清理。
+  React.useEffect(() => {
+    if (identity === null) return;
+    const roster = new Set(people.map((person) => person.id));
+    setPrintIds((ids) => ids.every((id) => roster.has(id)) ? ids : ids.filter((id) => roster.has(id)));
+  }, [identity, people]);
   const [printMode, setPrintMode] = React.useState<"wage" | "both" | "pays">("both");
   const [showPicker, setShowPicker] = React.useState(false);
   const [printKind, setPrintKind] = React.useState<"query" | "slips">("query");

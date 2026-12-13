@@ -90,6 +90,18 @@ assert.equal(created.status, 200, "前置：新建台账");
 const book2 = String(((await created.json()) as { bookId?: string }).bookId || "");
 assert.ok(book2, "前置：新建台账要返回 id");
 
+test("删除别的台账不会将当前册切回默认册", async () => {
+  const secondCookie = await cookieOf(created);
+  const third = await authPost({ op: "createBook", name: "仅用于删除的第三册" }, secondCookie);
+  assert.equal(third.status, 200);
+  const { bookId } = await third.json();
+  assert.ok(bookId && bookId !== book2);
+  const deleted = await authPost({ op: "deleteBook", id: bookId }, secondCookie);
+  assert.equal(deleted.status, 200);
+  assert.equal((await deleted.json()).bookId, book2);
+  assert.ok((await cookieOf(deleted)).split("; ").includes(`gongdi_b=${book2}`));
+});
+
 // 两本册子各写一份可区分的数据（管理员用 x-book 显式指定，不依赖 cookie）
 for (const [id, name] of [
   ["default", "DEFAULT-人"],

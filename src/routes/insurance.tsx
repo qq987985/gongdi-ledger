@@ -7,7 +7,7 @@ import { WideTable, usePager } from "~/components/wide-table";
 import { Need, useCanSave } from "~/components/can";
 import { useApp } from "~/lib/store";
 import { captureBookRequest, currentBookOwnerKey } from "~/lib/book-request";
-import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { ledgerDraftIdentitySnapshot, ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { daysBetween, localToday } from "~/lib/dates";
 import { uid, money } from "~/lib/utils";
 import { round2 } from "~/lib/wage";
@@ -146,10 +146,9 @@ function Modal({ title, onClose, children, dirty = false }: { title: string; onC
 function InsurancePage() {
   const { policyId, policyBook } = Route.useSearch();
   const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
-  const lastIdentity = React.useRef(identity);
-  if (identity !== null) lastIdentity.current = identity;
+  const draftIdentity = React.useSyncExternalStore(subscribeLedgerContext, ledgerDraftIdentitySnapshot, () => 0);
   // 同册拉取时保留草稿，换册后重新选择保单和人员。
-  return <InsuranceLedger key={JSON.stringify([lastIdentity.current, policyId, policyBook])} identity={identity} policyId={policyId} policyBook={policyBook} />;
+  return <InsuranceLedger key={JSON.stringify([draftIdentity, policyId, policyBook])} identity={identity} policyId={policyId} policyBook={policyBook} />;
 }
 
 function InsuranceLedger({ identity, policyId, policyBook }: { identity: string | null; policyId?: string; policyBook?: string }) {

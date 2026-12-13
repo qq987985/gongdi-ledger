@@ -1,3 +1,4 @@
+import { indexRecordsById } from "~/lib/record-identity";
 import * as React from "react";
 import { Button } from "./ui/button";
 import { Input } from "./ui/input";
@@ -48,7 +49,8 @@ export function ExpensePayoutEditor({ session, canEdit, busy, onClose, onSave, o
   const requireStatusChoice = mixedStatus;
   const requireIssuesCheck = !!existing?.issues.some((issue) => !["收款状态不一致", "收款日期不一致"].includes(issue));
   const locked = new Set(existing?.rows.map((row) => row.id) || []);
-  const candidates = session.all.filter((row) => !row.payoutId &&
+  const byId = indexRecordsById(session.all);
+  const candidates = session.all.filter((row) => byId.get(row.id) && !row.payoutId &&
     (candidateStatus === "all" || row.status === candidateStatus) &&
     (!q.trim() || [row.name, row.claimant, row.period, row.remark].some((value) => (value || "").includes(q.trim()))));
   const accountMap = new Map<string, { name: string; bank: string; card: string }>();

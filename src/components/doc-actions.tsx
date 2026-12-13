@@ -7,8 +7,8 @@ import { logOp } from "~/lib/audit";
 import { PreviewModal, previewKindOf, type PreviewTarget } from "~/components/preview";
 import { copyText } from "~/lib/utils";
 import { round2 } from "~/lib/wage";
-import { BOOK_CHANGED_MSG, bookFetch, captureBookRequest } from "~/lib/book-request";
-import { ledgerIdentitySnapshot } from "~/lib/nas-sync";
+import { BOOK_CHANGED_MSG, bookFetch, captureBookRequest, captureResourceRead } from "~/lib/book-request";
+import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 
 const DB_NAME = "gongdi-docs";
 const STORE = "docs";
@@ -127,23 +127,27 @@ export async function removeDoc(id: string, kind: string): Promise<void> {
 }
 
 export async function getDocBlob(id: string, kind: string, fileName?: string): Promise<DocBlob | null> {
-  if (nasEnabled()) {
-    try {
-      const r = await bookFetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
-        credentials: "include",
-      });
-      if (r.ok)
-        return {
-          blob: await r.blob(),
-          fileName:
-            fileName ||
-            decodeURIComponent(/filename="?([^";]+)"?/.exec(r.headers.get("content-disposition") || "")?.[1] || "") ||
-            "file",
-        };
-    } catch {}
-    return null;
-  }
-  return idbGet(id, kind);
+  try {
+    const check = captureResourceRead();
+    if (!nasEnabled()) {
+      const item = await idbGet(id, kind);
+      check();
+      return item;
+    }
+    const r = await bookFetch(`/api/doc?id=${encodeURIComponent(id)}&kind=${kind}`, {
+      credentials: "include",
+    });
+    if (!r.ok) return null;
+    const blob = await r.blob();
+    check();
+    return {
+      blob,
+      fileName:
+        fileName ||
+        decodeURIComponent(/filename="?([^";]+)"?/.exec(r.headers.get("content-disposition") || "")?.[1] || "") ||
+        "file",
+    };
+  } catch { return null; }
 }
 
 async function downloadDoc(id: string, kind: string, fileName?: string): Promise<boolean> {
@@ -154,8 +158,9 @@ async function downloadDoc(id: string, kind: string, fileName?: string): Promise
 }
 
 async function copyDoc(id: string, kind: string, fileName?: string): Promise<"image" | "name" | false> {
+  const identity = ledgerIdentitySnapshot();
   const hit = await getDocBlob(id, kind, fileName);
-  if (!hit) return false;
+  if (!hit || identity === null || identity !== ledgerIdentitySnapshot()) return false;
   const name = hit.fileName || fileName || "file";
   const type = hit.blob.type || "";
   if (type.startsWith("image/") && navigator.clipboard && "ClipboardItem" in window)
@@ -163,6 +168,7 @@ async function copyDoc(id: string, kind: string, fileName?: string): Promise<"im
       await navigator.clipboard.write([new ClipboardItem({ [type]: hit.blob })]);
       return "image";
     } catch {}
+  if (identity !== ledgerIdentitySnapshot()) return false;
   copyText(name);
   downloadBlob(hit.blob, name);
   return "name";
@@ -222,6 +228,7 @@ function askDupAction(fileName: string): Promise<"cancel" | "add" | "replace"> {
       return;
     }
     const wrap = document.createElement("div");
+    wrap.dataset.modal = "duplicate-file";
     wrap.style.cssText =
       "position:fixed;inset:0;z-index:80;display:flex;align-items:center;justify-content:center;background:rgba(28,25,21,.4);padding:16px";
     wrap.innerHTML = `<div role="dialog" aria-modal="true" style="width:100%;max-width:26rem;border-radius:14px;background:var(--color-surface);padding:1.25rem 1.25rem 1rem;border:1px solid var(--color-line);box-shadow:0 18px 50px rgba(27,36,48,.28)"><div style="font-size:15px;font-weight:600;color:var(--color-ink)">已有同名文件</div><p style="margin:8px 0 16px;font-size:13px;line-height:1.55;color:var(--color-muted)">重命名后的「${escapeHtml(fileName)}」已经存在。替换会盖掉现有文件；增加会另存为同名后加 -2、-3。</p><div style="display:flex;flex-wrap:wrap;gap:8px;justify-content:flex-end"><button type="button" data-act="cancel" style="border:1px solid var(--color-line-strong);background:var(--color-surface);color:var(--color-ink);padding:6px 12px;border-radius:8px;font-size:13px;cursor:pointer">取消</button><button type="button" data-act="add" style="border:1px solid var(--color-line-strong);background:var(--color-surface);color:var(--color-ink);padding:6px 12px;border-radius:8px;font-size:13px;cursor:pointer">增加</button><button type="button" data-act="replace" style="background:var(--color-accent);color:var(--color-accent-fg);padding:6px 12px;border-radius:8px;font-size:13px;cursor:pointer;border:0">替换</button></div></div>`;
@@ -229,6 +236,12 @@ function askDupAction(fileName: string): Promise<"cancel" | "add" | "replace"> {
       wrap.remove();
       resolve(act);
     };
+    wrap.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        finish("cancel");
+      }
+    });
     wrap.addEventListener("click", (e) => {
       const btn = (e.target as HTMLElement).closest("[data-act]");
       if (btn) finish(btn.getAttribute("data-act") as "cancel" | "add" | "replace");
@@ -292,6 +305,8 @@ export function DocActions({
   taken = [],
   onDeleted,
   onReplaced,
+  canMutate,
+  runMutation = (action) => action(),
   readOnly = false,
   allowCopy = true,
 }: {
@@ -300,23 +315,46 @@ export function DocActions({
   fileName?: string;
   suggest?: string;
   taken?: string[];
-  onDeleted?: () => void;
-  onReplaced?: (saved: string) => void;
+  onDeleted?: () => void | boolean;
+  onReplaced?: (saved: string) => void | boolean;
+  /** 编辑器可在传输前后复核打开时的台账、目标记录和草稿。 */
+  canMutate?: (stage: "start" | "commit") => boolean;
+  /** 同一编辑器有多个上传入口时，共用所属栏的操作锁。 */
+  runMutation?: (action: () => Promise<void>) => Promise<void>;
   /** true = 只读账号：只留查看/下载/复制，隐藏「替换 / 上传 / 删除」（1.8.7） */
   readOnly?: boolean;
   allowCopy?: boolean;
 }) {
   const ref = React.useRef<HTMLInputElement>(null);
-  const [preview, setPreview] = React.useState<PreviewTarget | null>(null);
-  function closePreview() {
-    setPreview((p) => {
-      if (p) URL.revokeObjectURL(p.url);
-      return null;
-    });
+  const writing = React.useRef(false);
+  const [busy, setBusy] = React.useState(false);
+  async function writeFile(action: () => Promise<void>) {
+    if (writing.current || (canMutate && !canMutate("start"))) return;
+    writing.current = true;
+    setBusy(true);
+    try {
+      await runMutation(action);
+    } finally {
+      writing.current = false;
+      setBusy(false);
+    }
   }
+  const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
+  const [preview, setPreview] = React.useState<PreviewTarget | null>(null);
+  const readVersion = React.useRef(0);
+  const closePreview = React.useCallback(() => setPreview(null), []);
+  React.useEffect(() => () => {
+    if (preview) URL.revokeObjectURL(preview.url);
+  }, [preview]);
+  React.useEffect(() => {
+    closePreview();
+    return () => { readVersion.current++; };
+  }, [closePreview, id, kind, fileName, identity]);
   /** 查看改为应用内弹窗：不再新开标签页（原来开完还得手动切回来再点下一次） */
   async function view() {
+    const version = ++readVersion.current;
     const hit = await getDocBlob(id, kind, fileName);
+    if (version !== readVersion.current || identity === null || identity !== ledgerIdentitySnapshot()) return;
     if (!hit) {
       toast.error("文件不在，可能还没上传成功");
       return;
@@ -377,6 +415,7 @@ export function DocActions({
           <input
             ref={ref}
             type="file"
+            disabled={busy}
             accept=".pdf,.ofd,.xml,.jpg,.jpeg,.png,.webp,.xlsx,.xls"
             className="sr-only"
             onChange={async (e) => {
@@ -399,19 +438,21 @@ export function DocActions({
               }
               // A11（专家评审）：原来这里没有 catch —— 上传失败（含服务端 403 权限不足、
               // 413「文件太大，最大 50MB」）时界面一声不响。把服务端原文交给用户。
-              let saved = "";
               try {
-                saved = (await setDoc(id, kind, named, { replace, request })) || named.name;
+                await writeFile(async () => {
+                  const saved = (await setDoc(id, kind, named, { replace, request })) || named.name;
+                  if (canMutate && !canMutate("commit")) return;
+                  if (onReplaced(saved) === false) return;
+                  toast.success(fileName ? `已替换为 ${saved}` : `已上传 ${saved}`);
+                });
               } catch (err) {
                 toast.error(err instanceof Error ? err.message : "上传失败，请检查网络后重试");
-                return;
               }
-              onReplaced(saved);
-              toast.success(fileName ? `已替换为 ${saved}` : `已上传 ${saved}`);
             }}
           />
           <button
             type="button"
+            disabled={busy}
             className="rounded-sm border border-line px-1.5 py-0.5 text-[11px] hover:border-accent"
             onClick={() => ref.current?.click()}
           >
@@ -423,18 +464,21 @@ export function DocActions({
       {onDeleted && fileName && !readOnly ? (
         <button
           type="button"
+          disabled={busy}
           className="rounded-sm border border-line px-1.5 py-0.5 text-[11px] text-muted hover:text-danger"
           onClick={async () => {
             if (!confirm(`确认删除影像资料「${fileName}」？删除后无法从这里找回。`)) return;
             // A11：删除失败（403 / 文件已经不在）也要说出来，不然用户以为删掉了
             try {
-              await removeDoc(id, kind);
+              await writeFile(async () => {
+                await removeDoc(id, kind);
+                if (canMutate && !canMutate("commit")) return;
+                if (onDeleted() === false) return;
+                toast.success("已删除影像资料");
+              });
             } catch (err) {
               toast.error(err instanceof Error ? err.message : "删除失败，请检查网络后重试");
-              return;
             }
-            onDeleted();
-            toast.success("已删除影像资料");
           }}
         >
           <Trash2 className="mr-1 inline size-3" />

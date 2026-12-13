@@ -6,6 +6,7 @@
  * `expense-bits.tsx` 继续 re-export 这两个名字，现有调用方零改动。
  */
 import type { Expense } from "./types";
+import { shallow } from "zustand/vanilla/shallow";
 
 export const PAY_METHODS = ["现金", "转账", "微信", "支付宝", "对公", "其他"];
 
@@ -16,6 +17,8 @@ export interface ExpenseEditSession {
 
 /** 一次费用编辑可关联数笔购买凭证。涉及的各行都须还是打开时的版本。 */
 export function expenseEditMatches(list: readonly Expense[], id: string, session: ExpenseEditSession): boolean {
+  if (typeof id !== "string" || !id.trim() ||
+      session.voucherPeers.some((row) => typeof row.id !== "string" || !row.id.trim())) return false;
   const originals = new Map(session.voucherPeers.map((row) => [row.id, row]));
   if (originals.size !== session.voucherPeers.length || originals.has(id)) return false;
   if (session.expected) {
@@ -25,7 +28,7 @@ export function expenseEditMatches(list: readonly Expense[], id: string, session
   const matched = new Set<string>();
   for (const item of list) {
     if (item.id !== id && !originals.has(item.id)) continue;
-    if (matched.has(item.id) || originals.get(item.id) !== item) return false;
+    if (matched.has(item.id) || !shallow(originals.get(item.id), item)) return false;
     matched.add(item.id);
   }
   return matched.size === originals.size;

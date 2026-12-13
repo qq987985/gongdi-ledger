@@ -1,17 +1,6 @@
 /**
- * A2（专家评审 20260917）：PUT 响应头的版本号必须与 GET / CAS **同源**。
- *
- * 复现的缺陷：`PUT /api/ledger` 原来用**请求体**算版本号
- *   `response.headers.set("X-Ledger-Revision", ledgerRevisionValue(body))`
- * 而 GET 与 CAS 基准都走「服务端读视图」（`readLedger()` 会先 `reconcileContractScans()`
- * 把磁盘上存在的合同扫描件名补进视图，只补内存、不回写）。于是只要
- * 「磁盘上有某合同的扫描件、客户端 body 里该合同 scanFileName 为空」，
- * 客户端存下的基准就**永远**对不上 → 下一次保存必然 409「已被其他设备修改」，
- * 而那个弹窗诱导用户点「以本机覆盖」→ 真丢别人的改动。
- *
- * 这里用真实 Route handler 复现整条链路：造出上述 fixture，连续两次 PUT（第二次带第一次
- * 返回的头）必须成功。旧代码在这条用例上必然 409（见文件末尾的注释：本地实测
- * 「PUT#2 用服务端自己刚返回的头 → 409」）。
+ * A2：GET、PUT 与 CAS 的修订号始终来自同一份规范化台账。
+ * 覆盖数字文本、磁盘历史扫描件自动补名、首次上传扫描件和真实并发冲突。
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -38,6 +27,7 @@ registerHooks({
 });
 
 const A = await import("../src/lib/accounts.server");
+const assets = await import("../src/lib/assets.server");
 const N = await import("../src/lib/nas-fs.server");
 const LEDGER = await import("../src/routes/api/ledger");
 
@@ -70,7 +60,7 @@ const body = {
   years: [2026],
   people: [{ id: "p1", name: "张三" }],
   attendance: [],
-  payments: [],
+  payments: [{ id: "pay1", owner: "张三", amount: "100" }],
   contracts: [{ id: "c1", name: "示例住宅A区", scanFileName: "" }],
 };
 
@@ -94,6 +84,7 @@ test("A2：PUT 返回的版本号 == 紧接着 GET 的版本号（同源）,且�
 
   const get = await call("GET");
   assert.equal(get.status, 200);
+  assert.equal(get.headers.get("cache-control"), "no-store");
   const view = (await get.json()) as { contracts?: { scanFileName?: string }[] };
   assert.equal(
     view.contracts?.[0]?.scanFileName,
@@ -106,7 +97,7 @@ test("A2：PUT 返回的版本号 == 紧接着 GET 的版本号（同源）,且�
   assert.notEqual(
     N.ledgerRevisionOf(body),
     rev1,
-    "请求体的 hash 必须与读视图的 hash 不同（否则这条 fixture 复现不了旧缺陷）",
+    "读取时金额由文本转换为数值，不能用原请求体算修订号",
   );
 
   // 磁盘上该合同的 scanFileName 仍然是空（补名只进内存视图，读路径不回写文件）
@@ -151,4 +142,23 @@ test("A2：真冲突照旧 409（同源口径没有把 CAS 磨平）", async () 
   assert.equal(ok.status, 200);
   const again = await call("PUT", { body, ifMatch: stale });
   assert.equal(again.status, 409, "旧版本号第二次写必须冲突");
+});
+
+test("首次上传扫描件不改变台账版本，保存关联后旧客户端仍会冲突", async () => {
+  const contract = { id: "first-upload", name: "新项目", scanFileName: "" };
+  const initial = { ...body, contracts: [contract] };
+  const first = await call("PUT", { body: initial });
+  assert.equal(first.status, 200);
+  const rev = first.headers.get("x-ledger-revision")!;
+  assert.equal((await (await call("GET")).json()).contracts[0].scanFileName, "");
+  const scanFileName = await assets.saveDoc(contract.id, "contract", Buffer.from("PDF"), "新项目扫描件.pdf");
+  assert.ok(scanFileName);
+  const refreshed = await call("GET");
+  assert.equal((await refreshed.json()).contracts[0].scanFileName, scanFileName);
+  assert.equal(refreshed.headers.get("x-ledger-revision"), rev);
+  assert.equal(await N.ledgerRevision(), rev);
+  const save = await call("PUT", { body: { ...initial, contracts: [{ ...contract, scanFileName }] }, ifMatch: rev });
+  assert.equal(save.status, 200);
+  assert.notEqual(save.headers.get("x-ledger-revision"), rev);
+  assert.equal((await call("PUT", { body: initial, ifMatch: rev })).status, 409);
 });

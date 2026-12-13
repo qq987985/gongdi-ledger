@@ -71,6 +71,6 @@ test("B-12② 源码守卫：月表必须显示警示条，且保存前拦住（
   assert.match(page, /from "~\/lib\/attendance-input"/, "判定与文案走 lib（页面不许自己写一套负数判断）");
   expectMinHits("B-12② 月表里 negativeDayRows/negativeDaysNotice/canSaveMonthDays 的调用点", countHits(page, /negativeDayRows\(|negativeDaysNotice\(|canSaveMonthDays\(/), 4, "现有 5 处：警示条 2 + 输入提示 1 + 保存拦截 2");
   assert.match(page, /\{negativeRows\.length > 0 \? <p className="text-sm text-warn">\{negativeNotice\}<\/p> : null\}/, "月表上方要有警示条");
-  assert.match(page, /if \(!canSaveMonthDays\(rows\)\) \{\s*toast\.error\(negativeDaysNotice\(rows\)\);\s*return;\s*\}/, "保存前必须拦住并给出原因");
+  assert.match(page, /if \(!canSaveMonthDays\(next\)\) \{\s*toast\.error\(negativeDaysNotice\(next\)\);\s*return;\s*\}/, "保存和移除都要校验本次实际留下的行");
   assert.match(page, /key === "days" && Number\(value\) < 0/, "输入时就该提示（不必等到保存）");
 });

@@ -111,7 +111,7 @@ export function PaymentSheets({
                 </thead>
                 <tbody>
                   {s.rows.map((p: Payment, i: number) => (
-                    <tr key={p.id}>
+                    <tr key={i}>
                       <td className="border border-black px-1 py-1">{i + 1}</td>
                       <td className="border border-black px-1 py-1">{p.date || "—"}</td>
                       <td className="border border-black px-1 py-1 font-medium">{isPaid(p) ? "已发" : "待发"}</td>

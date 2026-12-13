@@ -1,6 +1,7 @@
 import type * as XLSX from "xlsx";
 import { uid } from "../utils";
 import {
+  contractKey,
   contractRollup,
   normalizeContractStatus,
   normalizeEntry,
@@ -201,13 +202,7 @@ export function parseContractWorkbook(buf: ArrayBuffer | Uint8Array): {
   return { contracts, entries: splitLegacyReceipts(entries) };
 }
 
-/**
- * 合同的去重键：**唯一实现**（解析用 `keyOf`、整本/备份恢复用 `mergeContracts`、
- * 页面上的导入冲突提示都指这里）。原来是三处各写一份字符串拼接，改一处就分叉。
- */
-export function contractKey(c: Pick<ContractRecord, "year" | "code" | "name">): string {
-  return `${c.year}|${c.code}|${c.name}`;
-}
+export { contractKey };
 
 export interface ContractMergeResult {
   contracts: ContractRecord[];

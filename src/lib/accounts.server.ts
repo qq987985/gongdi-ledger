@@ -605,7 +605,7 @@ async function handleAccountOperation(
     const { removeBookDir } = await import("./nas-fs.server");
     await removeBookDir(book.id);
     const rest = booksOf(me, data.books);
-    const nextId = rest[0]?.id || "default";
+    const nextId = rest.find((b) => b.id === tenant.bookId)?.id || rest[0]?.id || "default";
     const token = await sessionToken(me);
     await logAuth(nextId, me, "删除台账", book.name, "台账");
     return jsonWithCookies({ ok: true, books: rest, bookId: nextId }, cookieHeaders(me, nextId, token));

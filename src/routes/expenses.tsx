@@ -14,7 +14,9 @@ import { ExpensePayoutEditor } from "~/components/expense-payout-editor";
 import { ExpensePayoutList } from "~/components/expense-payout-list";
 import { useExpensePayout } from "~/components/use-expense-payout";
 import { expensePayoutBatches } from "~/lib/expense-payout";
-import { ledgerContextSnapshot } from "~/lib/nas-sync";
+import { ledgerContextSnapshot, ledgerDraftIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { expenseEditMatches } from "~/lib/expense-rules";
+import { indexRecordsById } from "~/lib/record-identity";
 import { currentBookOwnerKey } from "~/lib/book-request";
 import { withLedgerUndo } from "~/lib/ledger-undo";
 import { ExpenseEditor } from "~/components/expense-editor";
@@ -81,9 +83,15 @@ function Mini({ label, value, hint }: { label: string; value: number; hint?: str
   );
 }
 function ExpensesPage() {
+  const draftIdentity = React.useSyncExternalStore(subscribeLedgerContext, ledgerDraftIdentitySnapshot, () => 0);
+  return <ExpenseLedger key={draftIdentity} />;
+}
+
+function ExpenseLedger() {
   const { payoutBatch, expenseId, sourceBook } = Route.useSearch();
   const { year, expenses, upsertExpense, removeExpenses, people } = useApp();
   const list = expenses || [];
+  const byId = React.useMemo(() => indexRecordsById(list), [list]);
   const names = uniqueNames(people, list);
   const [q, setQ] = React.useState("");
   const [status, setStatus] = React.useState("all");
@@ -92,30 +100,31 @@ function ExpensesPage() {
   const [pickedIds, setSelected] = React.useState<string[]>([]);
   const batchRows = React.useMemo(() => {
     const picked = new Set(pickedIds);
-    return list.filter((row) => picked.has(row.id));
-  }, [list, pickedIds]);
+    return list.filter((row) => byId.get(row.id) && picked.has(row.id));
+  }, [list, pickedIds, byId]);
   const selected = React.useMemo(() => batchRows.map((row) => row.id), [batchRows]);
   // 只根据整本费用剔除已消失的编号，保留筛选外的勾选。同编号日后重新导入也应重新选择。
   if (selected.length < pickedIds.length) setSelected(selected);
   const [editing, setEditing] = React.useState<any | null>(null);
   const [creating, setCreating] = React.useState(false);
   const [view, setView] = React.useState<"details" | "batches">("details");
-  const [editingContext, setEditingContext] = React.useState<string | null>(null);
   const [editingKey, setEditingKey] = React.useState("");
   const editingKeyRef = React.useRef("");
   const openedLink = React.useRef("");
   const clearSelection = React.useCallback(() => setSelected([]), []);
   const payout = useExpensePayout(clearSelection);
-  React.useEffect(() => {
-    setSelected([]); setEditing(null); setCreating(false); editingKeyRef.current = "";
-    return () => { editingKeyRef.current = ""; };
-  }, [payout.context]);
+  React.useEffect(() => () => { editingKeyRef.current = ""; }, []);
+  // 草稿跟随原册。每次点击单独核对本次操作的代际，上传途中切册或刷新则丢弃回包。
+  function editorCurrent() {
+    return editingKeyRef.current === editingKey && payout.context !== null && ledgerContextSnapshot() === payout.context;
+  }
   function startEditing(row: any, isNew: boolean) {
+    if (!isNew && !byId.get(row.id)) { toast.error("费用编号异常，无法确定要修改的记录。"); return; }
     if (blockedWrite("expenses.edit", permLabel("expenses.edit"))) return;
     const scope = ledgerContextSnapshot();
     if (scope === null) { toast.error("台账正在读取，请稍后编辑"); return; }
     const key = uid(); editingKeyRef.current = key; setEditingKey(key);
-    setEditingContext(scope); setCreating(isNew); setEditing(row);
+    setCreating(isNew); setEditing(row);
   }
   // 只读账号：新增/编辑/保存/删除/批量挂账入口一律拦（A 组报告第 17 项同源）
   const canViewExpense = useCan("expenses.view");
@@ -163,7 +172,10 @@ function ExpensesPage() {
     () => claimantBuckets(filterExpenses(list, { scope: scope as "year" | "all", year, status, claimant: ALL_BUCKETS, q })),
     [list, scope, year, status, q],
   );
-  const allChecked = pageRows.length > 0 && pageRows.every((e: any) => selected.includes(e.id));
+  if (claimant !== ALL_BUCKETS && !claimantOpts.some((bucket) => bucket.value === claimant)) setClaimant(ALL_BUCKETS);
+  const selectable = pageRows.filter((row) => byId.get(row.id));
+  const allChecked = selectable.length > 0 && selectable.every((row) => selected.includes(row.id));
+  const invalidCount = shown.filter((row) => !byId.get(row.id)).length;
   const totals = expenseTotals(shown);
   const printRows = React.useMemo(
     () => expensePrintRows({ list, selected, shown, printStatus }),
@@ -173,8 +185,9 @@ function ExpensesPage() {
   const shownIds = new Set(shown.map((row) => row.id));
   const hiddenSelected = batchRows.filter((row) => !shownIds.has(row.id)).length;
   const batches = React.useMemo(() => expensePayoutBatches(list), [list]);
-  const visibleBatches = batches.filter((batch) => batch.rows.some((row) => shownIds.has(row.id)));
-  const pending = shown.filter((row) => row.status === "未报销" && !row.payoutId);
+  const shownRows = new Set(shown);
+  const visibleBatches = batches.filter((batch) => batch.rows.some((row) => shownRows.has(row)));
+  const pending = shown.filter((row) => byId.get(row.id) && row.status === "未报销" && !row.payoutId);
   function openSelectedPayout() {
     payout.open(selected);
   }
@@ -184,6 +197,11 @@ function ExpensesPage() {
     setSelected([]);
   }
   function del(ids: string[]) {
+    if (payout.context === null || payout.context !== ledgerContextSnapshot()) return;
+    if (editing && !expenseEditMatches(useApp.getState().expenses, editing.id, { expected: editing, voucherPeers: [] })) {
+      toast.error("这笔费用已修改或删除，请先核对最新记录。");
+      return;
+    }
     const targets = list.filter((row) => ids.includes(row.id));
     if (!targets.length) return;
     if (blockedWrite("expenses.delete", permLabel("expenses.delete"))) return;
@@ -192,7 +210,10 @@ function ExpensesPage() {
     const scopeNote = hidden ? `其中 ${hidden} 笔在当前筛选范围外，也会删除。\n` : "";
     if (!confirmBatchDelete("报销", targets.length, `${scopeNote}合计 ¥${amount}。凭证原文件会保留。`, true)) return;
     const targetIds = new Set(targets.map((row) => row.id));
-    withLedgerUndo("删除报销", ["expenses"], () => removeExpenses([...targetIds]), "expenses.delete", "报销");
+    if (!withLedgerUndo("删除报销", ["expenses"], () => removeExpenses(ids), "expenses.delete", "报销")) {
+      toast.error("费用已移除或编号异常，本次没有删除。请重新核对。");
+      return;
+    }
     setSelected((current) => current.filter((id) => !targetIds.has(id)));
     if (editing && targetIds.has(editing.id)) {
       editingKeyRef.current = "";
@@ -293,6 +314,9 @@ function ExpensesPage() {
             </label>
             {selected.length ? <span className="text-xs text-muted">已勾选 {selected.length} 笔，打印时只用勾选的</span> : null}
           </div>
+          {invalidCount > 0 && <p role="alert" className="text-sm text-warn">
+            当前筛选中有 {invalidCount} 笔费用的记录编号为空或重复。仍计入合计，暂不能勾选或编辑，请先备份并核对原始记录和收款批次。
+          </p>}
           {view === "details" ? <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="outline" size="sm" disabled={!pending.length} onClick={() => setSelected(pending.map((row) => row.id))}>全选待收款（{pending.length}笔）</Button>
             <span className="text-xs text-muted">选择当前筛选下全部未报销、未分批的费用，可跨页办理。</span>
@@ -312,7 +336,7 @@ function ExpensesPage() {
             <ExpenseEditor
               key={editingKey}
               draft={editing}
-              isCurrent={() => editingKeyRef.current === editingKey && ledgerContextSnapshot() === editingContext}
+              isCurrent={editorCurrent}
               onManagePayout={(id) => { editingKeyRef.current = ""; setEditing(null); setCreating(false); payout.open([id]); }}
               creating={creating}
               all={list}
@@ -325,7 +349,7 @@ function ExpensesPage() {
               }}
               onSave={(row: Expense, voucherPeers = []) => {
                 if (blockedWrite("expenses.edit", permLabel("expenses.edit"))) return false;
-                if (editingKeyRef.current !== editingKey || ledgerContextSnapshot() !== editingContext) { toast.error("台账或编辑对象已改变，请重新打开，旧内容没有写入。"); return false; }
+                if (!editorCurrent()) { toast.error("台账或编辑对象已改变，请重新打开，旧内容没有写入。"); return false; }
                 const label = voucherPeers.length ? "共用购买凭证" : creating ? "新增报销" : "修改报销";
                 const saved = withLedgerUndo(label, ["expenses"], () => upsertExpense(row, {
                   expected: creating ? null : editing, voucherPeers,
@@ -355,8 +379,9 @@ function ExpensesPage() {
                       type="checkbox"
                       className="size-4"
                       checked={allChecked}
+                      disabled={!selectable.length}
                       onChange={(e) => {
-                        const ids = pageRows.map((r: any) => r.id);
+                        const ids = selectable.map((r) => r.id);
                         setSelected((s) => (e.target.checked ? [...new Set([...s, ...ids])] : s.filter((id) => !ids.includes(id))));
                       }}
                       aria-label="全选报销"
@@ -383,19 +408,21 @@ function ExpensesPage() {
                   </tr>
                 ) : null}
                 {pageRows.map((e: any, i: number) => {
-                  const on = editing?.id === e.id;
+                  const valid = Boolean(byId.get(e.id));
+                  const on = valid && editing?.id === e.id;
                   const sib = e.payoutId ? list.filter((x: any) => x.payoutId === e.payoutId).length : 0;
                   return (
                     <tr
-                      key={e.id}
+                      key={valid ? `id:${e.id}` : `invalid:${i}`}
                       className={`group border-b border-line last:border-0 hover:bg-accent-soft ${on || selected.includes(e.id) ? "bg-accent-soft" : ""}`}
-                      onClick={() => setSelected((s) => toggleSel(s, e.id, !s.includes(e.id)))}
+                      onClick={() => valid && setSelected((s) => toggleSel(s, e.id, !s.includes(e.id)))}
                     >
                       <td className="p-2" onClick={(ev) => ev.stopPropagation()}>
                         <input
                           type="checkbox"
                           className="size-4"
                           checked={selected.includes(e.id)}
+                          disabled={!valid}
                           onChange={(ev) => setSelected((s) => toggleSel(s, e.id, ev.target.checked))}
                           aria-label={`选择 ${e.name}`}
                         />
@@ -406,14 +433,14 @@ function ExpensesPage() {
                           size="sm"
                           type="button"
                           className="h-7 px-2 text-[11px]"
-                          disabled={!canEditExpense}
+                          disabled={!valid || !canEditExpense}
                           title={canEditExpense ? undefined : `你是只读账号（缺「${permLabel("expenses.edit")}」权限），改动不会保存。`}
                           onClick={() => {
                             if (blockedWrite("expenses.edit", permLabel("expenses.edit"))) return;
                             startEditing(e, false);
                           }}
                         >
-                          编辑
+                          {valid ? "编辑" : "编号异常"}
                         </Button>
                       </td>
                       <td className="py-2 px-3 tabular-nums text-muted">{(pager.page - 1) * pager.size + i + 1}</td>
@@ -534,7 +561,7 @@ function ExpenseSheets({ rows, showVoucher }: { rows: any[]; showVoucher?: boole
               const cells = [i + 1, e.name, e.period || e.date, money(e.amount), e.remark || ""];
               if (showVoucher) cells.push(e.voucherFileName || (e.payMethod === "现金" ? "现金" : "—"));
               return (
-                <tr key={e.id}>
+                <tr key={i}>
                   {cells.map((v, k) => (
                     <td key={k} className="border border-black px-1 py-1">
                       {v}

@@ -205,10 +205,10 @@ test("守卫自检：printSeparationIssue 能抓出「打印件在包裹内」�
 
 test("约定：含 window.print() 的页面必须「屏幕内容 no-print + 打印件在外」（防整页被印出来）", async () => {
   const bad: string[] = [];
-  let checked = 0;
+  const checked = new Set<string>();
   for (const { file, text } of await uiSources()) {
     if (!/window\.print\s*\(/.test(text)) continue;
-    checked += 1;
+    checked.add(file);
     // 本文件 import 的组件里，哪些源码含 print-only（打印件由组件渲染）
     const sheetNames: string[] = [];
     for (const m of text.matchAll(/import\s*\{([^}]*)\}\s*from\s*"~\/components\/([\w\-/]+)"/g)) {
@@ -233,10 +233,15 @@ test("约定：含 window.print() 的页面必须「屏幕内容 no-print + 打�
   }
   expectMinHits(
     "ui 守卫：扫描到的打印入口页面数",
-    checked,
-    8,
-    "现有 8 处 window.print()：发放 / 保险 / 合同 / 报销（2 个按钮）/ 个人查询 / 合同编辑弹窗 + 1.8.15 新增的考勤页、人员页",
+    checked.size,
+    7,
+    "发放、保险、合同、报销、查询、考勤、人员分别负责打印",
   );
+  for (const route of ["payments", "insurance", "contracts", "expenses", "query", "attendance", "people"]) {
+    assert.ok(checked.has(`src/routes/${route}.tsx`), `${route} 打印入口须受分离守卫覆盖`);
+  }
+  const editor = await readFile(new URL("../src/components/contract-editor.tsx", import.meta.url), "utf8");
+  assert.match(editor, /onClick=\{onPrint\}/, "合同弹窗委托所属页面打印当前正在查看的合同");
   assert.deepEqual(
     bad,
     [],

@@ -22,7 +22,7 @@ import { monthPay, parseOtRule, wageLabel, getWageAt } from "~/lib/wage";
 // 月表合计与「年度汇总 → 分月表」的唯一实现（屏幕页脚与打印表尾共用，见文件头）
 import { monthPrintTables, monthTotals, monthTeamTables } from "~/lib/attendance-month";
 import { ALL_BUCKETS, groupBuckets } from "~/lib/buckets";
-import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { ledgerDraftIdentitySnapshot, ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { nameKey } from "~/lib/receiver";
 import { captureBookRequest } from "~/lib/book-request";
 import { permLabel } from "~/lib/perms";
@@ -38,11 +38,10 @@ const UNSAVED_MSG = "本月考勤有未保存的修改，离开就会丢失";
 function AttendancePage() {
   const store = useApp();
   const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
-  const lastIdentity = React.useRef(identity);
-  if (identity !== null) lastIdentity.current = identity;
+  const draftIdentity = React.useSyncExternalStore(subscribeLedgerContext, ledgerDraftIdentitySnapshot, () => 0);
   const { year, people, attendance, saveAttendanceMonth, addYear } = store;
   const [month, setMonth] = React.useState<number | null>(null);
-  const existing = attendance.filter((a) => a.year === year && a.month === (month || 0));
+  const existing = React.useMemo(() => attendance.filter((a) => a.year === year && a.month === month), [attendance, year, month]);
   const upcoming = nextYear(derivedYears(store));
   // 月表是本地编辑、「保存本月」才落盘：切月 / 返回总览 / 底部导航 / 浏览器返回 / 刷新关标签 /
   // 换台账 / 换年份，全部由这一处拦（lib/unsaved.ts + components/unsaved-guard.tsx）。
@@ -57,8 +56,11 @@ function AttendancePage() {
   const printedRequest = React.useRef(0);
   const monthReady = identity !== null && monthSheet.identity === identity && monthSheet.year === year && monthSheet.month === month;
   const teamOptions = groupBuckets(monthReady ? monthSheet.rows.map((row) => row.team) : [], "未分班组");
+  if (monthReady && printTeam !== ALL_BUCKETS && !teamOptions.some((team) => team.value === printTeam)) {
+    setPrintTeam(ALL_BUCKETS);
+  }
   const teamTables = React.useMemo(() => monthReady ? monthTeamTables(monthSheet.rows, printTeam) : [], [monthReady, monthSheet.rows, printTeam]);
-  React.useEffect(() => { setPrintTeam(ALL_BUCKETS); setMonthPrint("full"); }, [year, month, identity]);
+  React.useEffect(() => { setPrintTeam(ALL_BUCKETS); setMonthPrint("full"); }, [year, month, draftIdentity]);
   // 先提交打印件，再调用浏览器打印；切换打印类型不能印到上一种内容。
   React.useEffect(() => {
     if (!printRequest || printRequest === printedRequest.current) return;
@@ -69,6 +71,7 @@ function AttendancePage() {
   useUnsavedChanges(monthDirty, UNSAVED_MSG, canEditMonth);
   const leaveMonth = (action: () => void) => {
     if (!confirmLeaveUnsaved()) return;
+    setMonthDirty(false);
     action();
   };
   if (month == null)
@@ -125,7 +128,7 @@ function AttendancePage() {
           <p className="basis-full text-xs text-muted">只打印本月姓名、出勤天数、加班小时及班组合计，不含工资金额。{monthSheet.dirty ? "使用当前月表，含未保存的修改。" : ""}</p>
           {monthReady && !teamTables.length && <p className="basis-full text-sm text-muted">所选班组本月没有考勤记录。</p>}
         </section>
-        <MonthFiles year={year} month={month} />
+        <MonthFiles key={`files-${draftIdentity}-${year}-${month}`} year={year} month={month} identity={identity} />
         <MonthTable
           year={year}
           month={month}
@@ -138,11 +141,11 @@ function AttendancePage() {
           onData={(data) => setMonthSheet({ ...data, year, month, identity: identity || "" })}
           onSave={(rows) => {
             // 只读账号不落盘、也不弹「已保存」（A 组报告第 17 项同源）
-            if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return;
+            if (!identity || identity !== ledgerIdentitySnapshot() || blockedWrite("attendance.edit", permLabel("attendance.edit"))) return false;
             saveAttendanceMonth(year, month, rows);
-            toast.success("本月考勤已保存");
+            return true;
           }}
-          key={`${year}-${month}-${lastIdentity.current || "pending"}`}
+          key={`${year}-${month}-${draftIdentity}`}
         />
         </div>
         {/* 打印件必须渲染在 no-print 包裹**之外**：屏幕态隐藏（.print-only），只在打印时出现 */}
@@ -415,6 +418,7 @@ function YearOverview({
 }
 
 interface MonthRow {
+  id: string;
   name: string;
   team: string;
   days: number;
@@ -442,15 +446,15 @@ function MonthTable({
   onDirtyChange?: (dirty: boolean) => void;
   /** 把屏幕月表用的**同一份** rows / 合计交给父级渲染的打印件（打印件自己不重算，见 ledger-print-sheets.tsx） */
   onData?: (data: MonthSheetData) => void;
-  onSave: (rows: MonthRow[]) => void;
+  onSave: (rows: MonthRow[]) => boolean;
 }) {
-  const byName = Object.fromEntries(existing.map((a) => [a.name, a]));
   // 只读账号：月表里的一切写入入口（保存/加人/删人/上传影像）都不出现
   const canEditMonth = useCanSave("attendance.edit");
   // 初始快照：与保存后的 store 数据同序同字段，保存成功后 dirty 会自动回到 false
-  const initialRows: MonthRow[] = existing
+  const sourceRows = React.useMemo(() => existing
     .filter((a) => a.name.trim())
     .map((a) => ({
+      id: a.id || "",
       name: a.name,
       team: a.team || "",
       days: a.days ?? 0,
@@ -458,68 +462,51 @@ function MonthTable({
       allowance: a.allowance ?? 0,
       deduction: a.deduction ?? 0,
       remark: a.remark ?? "",
-    }));
-  const [rows, setRows] = React.useState<MonthRow[]>(() => initialRows);
-  const sourceSnapshot = JSON.stringify(initialRows);
-  const previousSource = React.useRef(sourceSnapshot);
-  React.useEffect(() => {
-    const previous = previousSource.current;
-    if (previous === sourceSnapshot) return;
-    previousSource.current = sourceSnapshot;
-    // 不按姓名或位置猜测合并；仅整表未编辑时刷新，脏月表完整保留。
-    setRows((current) => JSON.stringify(current) === previous ? JSON.parse(sourceSnapshot) as MonthRow[] : current);
-  }, [sourceSnapshot]);
-  const dirty = JSON.stringify(rows) !== sourceSnapshot;
+    })), [existing]);
+  const sourceSnapshot = React.useMemo(() => JSON.stringify(sourceRows), [sourceRows]);
+  const initialRows = React.useMemo(() => {
+    const ids = new Set<string>();
+    return sourceRows.map((row) => {
+      const id = row.id && !ids.has(row.id) ? row.id : uid();
+      ids.add(id);
+      return id === row.id ? row : { ...row, id };
+    });
+  }, [sourceRows]);
+  const [draft, setDraft] = React.useState<{ base: string; rows: MonthRow[] } | null>(null);
+  const rows = draft?.rows ?? initialRows;
+  const dirty = draft !== null;
+  const conflicted = dirty && draft.base !== sourceSnapshot;
+  function changeRows(next: MonthRow[]) {
+    setDraft(JSON.stringify(next) === JSON.stringify(initialRows) ? null : { base: draft?.base ?? sourceSnapshot, rows: next });
+  }
   React.useEffect(() => {
     onDirtyChange?.(dirty);
   }, [dirty, onDirtyChange]);
   const [pick, setPick] = React.useState("");
   const [selected, setSelected] = React.useState<string[]>([]);
   const pmap = indexPeopleByName(people);
-  const used = new Set(rows.map((r) => r.name));
-  const unused = people.filter((p) => p.name && !used.has(p.name));
+  const used = new Set(rows.map((r) => nameKey(r.name)));
+  const unused = people.filter((p) => nameKey(p.name) && !used.has(nameKey(p.name)));
+  if (pick && !unused.some((p) => p.name === pick)) setPick("");
+  const visibleIds = new Set(rows.map((r) => r.id));
+  if (selected.some((id) => !visibleIds.has(id))) setSelected(selected.filter((id) => visibleIds.has(id)));
   function addNames(names: string[]) {
-    setRows((prev) => {
-      const have = new Set(prev.map((r) => r.name));
-      const extra = names
-        .filter((n) => n && !have.has(n))
-        .map((n) => {
-          const p = pmap.get(nameKey(n));
-          const old = p === null ? undefined : byName[n];
-          return {
-            name: n,
-            team: old?.team || p?.team || "",
-            days: old?.days ?? 0,
-            otHours: old?.otHours ?? 0,
-            allowance: old?.allowance ?? 0,
-            deduction: old?.deduction ?? 0,
-            remark: old?.remark ?? "",
-          };
-        });
-      return extra.length ? [...prev, ...extra] : prev;
-    });
+    const extra = [...new Set(names.map(nameKey))].filter((name) => name && !used.has(name)).map((name) => ({
+      id: uid(), name, team: pmap.get(name)?.team || "", days: 0, otHours: 0, allowance: 0, deduction: 0, remark: "",
+    }));
+    if (extra.length) changeRows([...rows, ...extra]);
   }
-  function removeAt(i: number) {
-    const name = rows[i]?.name;
-    if (!name) return;
-    if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return;
-    // 与「删除所选」口径一致：确认后立即保存本月（避免行已消失但实际未删除）
-    if (!confirm(`从本月考勤里去掉「${name}」？\n\n人员档案和发放记录不动，本月会立即保存。`)) return;
-    const keep = rows.filter((_, idx) => idx !== i);
-    setRows(keep);
-    setSelected((s) => s.filter((n) => n !== name));
-    onSave(keep);
-    toast.success(`已从本月去掉 ${name}`);
-  }
-  function removeSelected() {
-    if (!selected.length) return;
-    if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return;
-    if (!confirmBatchDelete("本月考勤", selected.length, "只从本月名单里去掉这些人。人员档案和发放记录不动。保存后生效。")) return;
-    const keep = rows.filter((r) => !selected.includes(r.name));
-    setRows(keep);
-    setSelected([]);
-    onSave(keep);
-    toast.success(`已从本月去掉 ${selected.length} 人`);
+  function saveRows(next: MonthRow[], removed: MonthRow[] = []) {
+    if (conflicted || !identity || identity !== ledgerIdentitySnapshot()) return;
+    if (!canSaveMonthDays(next)) {
+      toast.error(negativeDaysNotice(next));
+      return;
+    }
+    if (removed.length && !confirmBatchDelete("本月考勤", removed.length,
+      `移除${removed.length === 1 ? `「${removed[0].name}」这一条` : "所勾选的记录"}，并保存本月其余修改。`)) return;
+    if (!onSave(next)) return;
+    setDraft(null);
+    toast.success(removed.length ? `已移出 ${removed.length} 条考勤` : "本月考勤已保存");
   }
   const calcRows = rows.map((r) => {
     const p = pmap.get(nameKey(r.name));
@@ -574,21 +561,16 @@ function MonthTable({
       toast.warning(`${rows[i]?.name || ""} 的出勤天数填了 ${value}，一个月最多 31 天，请核对`);
     if (key === "days" && Number(value) < 0)
       toast.warning(`${rows[i]?.name || ""} 的出勤天数是负数（${value}）：会算成负工资，也不会被年度汇总算作有内容`);
-    setRows((prev) => {
-      const next = prev.slice();
-      const row = { ...next[i] };
-      if (key === "remark") (row as any)[key] = value;
-      else (row as any)[key] = Number(value) || 0;
-      next[i] = row;
-      return next;
-    });
+    const next = rows.slice();
+    next[i] = { ...next[i], [key]: key === "remark" ? value : Number(value) || 0 };
+    changeRows(next);
   }
   return (
     <>
-      <div className="flex flex-wrap items-end gap-2 rounded-lg border border-line bg-surface px-4 py-3">
+      {canEditMonth ? <div className="flex flex-wrap items-end gap-2 rounded-lg border border-line bg-surface px-4 py-3">
         <div className="min-w-40 flex-1">
           <div className="text-xs text-muted">从人员表加入本月出勤</div>
-          <select className="field-select mt-1 w-full" value={pick} onChange={(e) => setPick(e.target.value)}>
+          <select aria-label="选择加入月表的人员" className="field-select mt-1 w-full" value={pick} onChange={(e) => setPick(e.target.value)}>
             <option value="">{unused.length ? "选择姓名" : "在册人员都已加入"}</option>
             {unused.map((p) => (
               <option value={p.name} key={p.id}>
@@ -611,7 +593,7 @@ function MonthTable({
         <Button variant="outline" onClick={() => addNames(unused.map((p) => p.name))} disabled={!unused.length}>
           加入全部在册
         </Button>
-      </div>
+      </div> : null}
       {missingRule > 0 ? (
         <p className="text-sm text-warn">
           有 {missingRule} 人还没在人员表设加班规则，加班费会算成 0。到「人员」里填「按小时:25」或「折算:8」。
@@ -620,6 +602,12 @@ function MonthTable({
       {unknown > 0 ? <p className="text-sm text-warn">有 {unknown} 人不在人员表，无法带入加班规则。请先在人员里添加。</p> : null}
       {/* B-12②：负出勤天数不能静默（月表页脚会出负工资、年度汇总还会漏掉这个人） */}
       {negativeRows.length > 0 ? <p className="text-sm text-warn">{negativeNotice}</p> : null}
+      {conflicted && <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-line p-3 text-sm">
+        <span>本月考勤已有其他修改。草稿已保留，可先核对，再载入最新月表。</span>
+        <Button type="button" size="sm" variant="outline" disabled={!identity} onClick={() => {
+          if (confirm("放弃本页草稿并载入最新月表？")) { setDraft(null); setSelected([]); }
+        }}>载入最新月表</Button>
+      </div>}
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-surface px-4 py-3 text-sm">
         <div className="flex flex-wrap items-center gap-4">
           <span>
@@ -643,8 +631,10 @@ function MonthTable({
           <span>
             应发 <b className="tabular-nums">¥{money(totals.pay)}</b>
           </span>
-          {selected.length > 0 ? (
-            <Button variant="danger" size="sm" type="button" onClick={removeSelected}>
+          {canEditMonth && selected.length > 0 ? (
+            <Button variant="danger" size="sm" type="button" disabled={!identity || conflicted} onClick={() => {
+              saveRows(rows.filter((row) => !selected.includes(row.id)), rows.filter((row) => selected.includes(row.id)));
+            }}>
               删除所选（{selected.length}）
             </Button>
           ) : null}
@@ -652,15 +642,8 @@ function MonthTable({
         {dirty ? <span className="text-xs text-warn">有未保存的修改</span> : null}
         {canEditMonth ? (
           <Button
-            onClick={() => {
-              // B-12②：负数天数的月份不落盘（先把数改对，或删掉那一行）——
-              // 否则负工资会进台账，而且这条记录在年度汇总里等于不存在
-              if (!canSaveMonthDays(rows)) {
-                toast.error(negativeDaysNotice(rows));
-                return;
-              }
-              onSave(rows);
-            }}
+            disabled={!identity || conflicted}
+            onClick={() => saveRows(rows)}
           >
             保存本月
           </Button>
@@ -674,8 +657,9 @@ function MonthTable({
                 <input
                   type="checkbox"
                   className="size-4"
-                  checked={rows.length > 0 && rows.every((r) => selected.includes(r.name))}
-                  onChange={(e) => setSelected(e.target.checked ? rows.map((r) => r.name) : [])}
+                  disabled={!canEditMonth}
+                  checked={rows.length > 0 && rows.every((r) => selected.includes(r.id))}
+                  onChange={(e) => setSelected(e.target.checked ? rows.map((r) => r.id) : [])}
                   aria-label="全选本月考勤"
                 />
               </th>
@@ -703,23 +687,24 @@ function MonthTable({
               </tr>
             ) : null}
             {calcRows.map((r, i) => (
-              <tr className="border-b border-line last:border-0" key={`${r.name}-${i}`}>
+              <tr className="border-b border-line last:border-0" key={r.id}>
                 <td className="p-2">
                   <input
                     type="checkbox"
                     className="size-4"
-                    checked={selected.includes(r.name)}
-                    onChange={(e) => setSelected((s) => toggleSel(s, r.name, e.target.checked))}
+                    disabled={!canEditMonth}
+                    checked={selected.includes(r.id)}
+                    onChange={(e) => { const checked = e.target.checked; setSelected((s) => toggleSel(s, r.id, checked)); }}
                     aria-label={`选择 ${r.name}`}
                   />
                 </td>
                 <td className="p-2 font-medium">{r.name}</td>
                 <td className="p-2 text-muted">{r.teamLabel || "—"}</td>
                 <td className="p-2">
-                  <Input className="h-9 w-24" type="number" step="0.5" value={r.days} onChange={(e) => patch(i, "days", e.target.value)} />
+                  <Input readOnly={!canEditMonth} className="h-9 w-24" type="number" step="0.5" value={r.days} onChange={(e) => patch(i, "days", e.target.value)} />
                 </td>
                 <td className="p-2">
-                  <Input className="h-9 w-24" type="number" step="0.5" value={r.otHours} onChange={(e) => patch(i, "otHours", e.target.value)} />
+                  <Input readOnly={!canEditMonth} className="h-9 w-24" type="number" step="0.5" value={r.otHours} onChange={(e) => patch(i, "otHours", e.target.value)} />
                 </td>
                 <td className="p-2">
                   <Input
@@ -727,6 +712,7 @@ function MonthTable({
                     type="number"
                     step="0.01"
                     value={r.allowance}
+                    readOnly={!canEditMonth}
                     onChange={(e) => patch(i, "allowance", e.target.value)}
                   />
                 </td>
@@ -736,6 +722,7 @@ function MonthTable({
                     type="number"
                     step="0.01"
                     value={r.deduction}
+                    readOnly={!canEditMonth}
                     onChange={(e) => patch(i, "deduction", e.target.value)}
                   />
                 </td>
@@ -745,12 +732,13 @@ function MonthTable({
                 <td className="p-2 tabular-nums">{r.ambiguous ? "—" : `¥${money(r.meal)}`}</td>
                 <td className="p-2 font-medium tabular-nums">{r.ambiguous ? "—" : `¥${money(r.pay)}`}</td>
                 <td className="p-2">
-                  <Input className="h-9 w-36" value={r.remark} onChange={(e) => patch(i, "remark", e.target.value)} />
+                  <Input readOnly={!canEditMonth} className="h-9 w-36" value={r.remark} onChange={(e) => patch(i, "remark", e.target.value)} />
                 </td>
                 <td className="p-2">
-                  <Button variant="ghost" size="icon" className="size-9" onClick={() => removeAt(i)} aria-label={`移出 ${r.name}`}>
+                  {canEditMonth && <Button variant="ghost" size="icon" className="size-9" disabled={!identity || conflicted}
+                    onClick={() => saveRows(rows.filter((row) => row.id !== r.id), [r])} aria-label={`移出 ${r.name}`}>
                     <Trash2 className="size-4" />
-                  </Button>
+                  </Button>}
                 </td>
               </tr>
             ))}
@@ -761,7 +749,7 @@ function MonthTable({
   );
 }
 
-function MonthFiles({ year, month }: { year: number; month: number }) {
+function MonthFiles({ year, month, identity }: { year: number; month: number; identity: string | null }) {
   const docs = useApp((s) => s.attendanceDocs || []);
   const add = useApp((s) => s.addAttendanceDoc);
   const patch = useApp((s) => s.patchAttendanceDoc);
@@ -772,6 +760,18 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
   const [uploading, setUploading] = React.useState(false);
   // 上传影像也要写台账（attendanceDocs）：只读账号不给上传入口
   const canUpload = useCanSave("attendance.edit");
+  function canWriteFile(doc?: AttendanceDoc) {
+    if (!identity || identity !== ledgerIdentitySnapshot()) {
+      toast.error("台账正在读取或已切换，请回到原台账核对考勤影像。");
+      return false;
+    }
+    if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return false;
+    if (!doc) return true;
+    const matches = (useApp.getState().attendanceDocs || []).filter((item) => item.id === doc.id);
+    if (matches.length === 1 && matches[0].year === year && matches[0].month === month && matches[0].fileName === doc.fileName) return true;
+    toast.error("考勤影像的关联记录已变化，请重新核对。");
+    return false;
+  }
   // 自动命名跟随**当前正在编辑的年月**（原提示写死「2026年3月」，
   // 编辑 2025-12 时也这么说 —— A 组报告第 64 项）
   const autoName = `考勤-${year}年${month}月`;
@@ -789,13 +789,12 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
           kind="file"
           compact
           multiple
-          disabled={uploading}
+          disabled={uploading || !identity}
           accept=".pdf,.jpg,.jpeg,.png,.webp,.xlsx,.xls"
           label={uploading ? "上传中…" : "上传影像"}
           hint="点击选择，或把文件拖到这里，可一次多份"
           onFiles={async (files) => {
-            if (!files.length || uploading) return;
-            if (blockedWrite("attendance.edit", permLabel("attendance.edit"))) return;
+            if (!files.length || uploading || !canWriteFile()) return;
             const request = captureBookRequest();
             setUploading(true);
             try {
@@ -805,13 +804,17 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
                 const id = uid();
                 const pack = await prepareNamedFile(file, attendanceBase(year, month), taken, "");
                 if (!pack) continue;
+                if (!canWriteFile()) return;
                 const saved = (await setDoc(id, "attendance", pack.file, { replace: pack.replace, request })) || pack.file.name;
+                if (!canWriteFile()) return;
                 taken.push(saved);
                 add({ id, year, month, fileName: saved, remark });
                 uploaded += 1;
               }
-              setRemark("");
-              if (uploaded) toast.success(`已上传 ${uploaded} 份`);
+              if (uploaded) {
+                setRemark("");
+                toast.success(`已上传 ${year} 年 ${month} 月考勤影像 ${uploaded} 份`);
+              }
             } catch (err) {
               // A11（专家评审）：原来只有 try/finally —— 上传失败（403 权限 / 413 文件太大）
               // 界面毫无反应，用户以为传上去了
@@ -823,7 +826,7 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
         />
         ) : null}
       </div>
-      <Input className="mt-3" value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="备注（选填，会写在接下来上传的文件上）" />
+      <Input className="mt-3" disabled={!canUpload || !identity || uploading} value={remark} onChange={(e) => setRemark(e.target.value)} placeholder="备注（选填，会写在接下来上传的文件上）" />
       {list.length === 0 ? <p className="mt-3 text-sm text-muted">还没有影像资料。</p> : null}
       <ul className="mt-3 space-y-2">
         {list.map((d: AttendanceDoc) => (
@@ -841,7 +844,8 @@ function MonthFiles({ year, month }: { year: number; month: number }) {
               fileName={d.fileName}
               suggest={attendanceBase(year, month)}
               taken={docs.map((x: AttendanceDoc) => x.fileName)}
-              readOnly={!canUpload}
+              readOnly={!canUpload || !identity}
+              canMutate={() => canWriteFile(d)}
               onReplaced={(name) => patch(d.id, { fileName: name })}
               onDeleted={() => remove([d.id])}
             />

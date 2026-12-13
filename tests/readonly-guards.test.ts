@@ -31,6 +31,7 @@ function stripComments(s: string): string {
 
 /** 有编辑/新增/删除入口的模块页面：都必须走 blockedWrite（或 DocActions/PhotoSlot 的 readOnly） */
 const EDIT_PAGES = [
+  "src/routes/files.tsx",
   "src/routes/people.tsx",
   "src/routes/attendance.tsx",
   "src/routes/payments.tsx",

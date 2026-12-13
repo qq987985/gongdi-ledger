@@ -3,7 +3,7 @@
  * 环境：DATA_DIR、PORT（默认4700）、PLAYWRIGHT_CORE、E2E_CHROME。
  */
 import assert from "node:assert/strict";
-import { mkdir, copyFile, writeFile } from "node:fs/promises";
+import { mkdir, copyFile, readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pdfPageTexts } from "./print-pdf.mjs";
 
@@ -29,6 +29,9 @@ try {
   const auth = await ctx.request.post("/api/auth", { data: { op: status.needSetup ? "setup" : "login", username: "admin", password: "12345678", name: "合成核对测试" } });
   assert.equal(auth.status(), 200);
   const seed = await (await ctx.request.get("/api/ledger")).json();
+  const fixture = JSON.parse(await readFile(resolve(process.env.DATA_DIR, "books/default/ledger.json"), "utf8"));
+  assert.ok(fixture.people.length >= 12 && fixture.attendance.length, "请先生成专用合成数据");
+  assert.deepEqual(seed.people, fixture.people, "测试端口与 DATA_DIR 中的合成台账须一致");
   const names = ["核对甲", "核对乙", "核对丙", "核对丁"];
   const teams = ["乙组", "甲组", "乙组", ""];
   const people = names.map((name, i) => ({ ...seed.people[0], id: `q-p${i}`, name, team: teams[i], dailyWage: 100, mealAllowance: 0, wageHistory: [], otRule: "按小时:20", idCard: "ID-SYNTHETIC-SECRET", cardNo: "BANK-SYNTHETIC-SECRET" }));
@@ -50,6 +53,16 @@ try {
     await put(data);
     await page.goto(route, { waitUntil: "networkidle" });
     await page.getByRole("heading", { name: route === "/query" ? "查询" : "2026年考勤", exact: true }).waitFor();
+  }
+  async function prepareRefresh() {
+    await page.evaluate(async () => {
+      const src = [...document.scripts].find((s) => /\/assets\/index-[^/]+\.js/.test(s.src))?.src;
+      if (!src) throw Error("找不到构建入口");
+      const mod = await import(src);
+      const candidates = Object.values(mod).filter((fn) => typeof fn === "function" && /\.seed/.test(fn.toString()) && /\.then/.test(fn.toString()) && /\.catch/.test(fn.toString()));
+      if (candidates.length !== 1) throw Error(`同步入口识别失败 ${candidates.length}`);
+      window.__pullLedger = candidates[0];
+    });
   }
   async function print(button = "打印查询结果") {
     const before = await page.evaluate(() => window.__printCount);
@@ -216,6 +229,18 @@ try {
     assert.ok(await page.getByRole("button", { name: "打印工资条 0 张", exact: true }).isVisible());
     await page.getByRole("button", { name: "选择人员", exact: true }).click();
   }
+  await prepareRefresh();
+  await page.getByRole("button", { name: "选择人员", exact: true }).click();
+  await page.getByRole("checkbox", { name: names[1], exact: true }).check();
+  await print("打印工资条 1 张");
+  await pdf("proxy-incoming-slip", [names[1], `代${names[0]}收`, "200.00"]);
+  await put({ ...sample, people: people.filter((p) => p.id !== people[1].id) });
+  await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
+  await page.getByRole("button", { name: "打印工资条 0 张", exact: true }).waitFor();
+  await put(sample);
+  await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
+  assert.equal(await page.getByRole("checkbox", { name: names[1], exact: true }).isChecked(), false, "同编号重新导入须重新勾选");
+  await page.getByRole("button", { name: "选择人员", exact: true }).click();
   report.push({ scenario: "wage-archive-disclosure-and-cross-filter-additive-slip-selection", widths: [1440, 375, 390], passed: true });
   await range(2026, 11, 2026, 11);
   await page.getByRole("button", { name: "选择人员", exact: true }).click();
@@ -282,14 +307,7 @@ try {
   await load(refreshSample, "/attendance");
   await page.getByRole("button", { name: /^11月/ }).first().click();
   await print("按班组打印考勤");
-  await page.evaluate(async () => {
-    const src = [...document.scripts].find((s) => /\/assets\/index-[^/]+\.js/.test(s.src))?.src;
-    if (!src) throw Error("找不到构建入口");
-    const mod = await import(src);
-    const candidates = Object.values(mod).filter((fn) => typeof fn === "function" && /\.seed/.test(fn.toString()) && /\.then/.test(fn.toString()) && /\.catch/.test(fn.toString()));
-    if (candidates.length !== 1) throw Error(`同步入口识别失败 ${candidates.length}`);
-    window.__pullLedger = candidates[0];
-  });
+  await prepareRefresh();
   await put({ ...refreshSample, people: people.map((p, i) => i ? p : { ...p, team: "刷新组", dailyWage: 110 }) });
   await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
   await page.getByLabel("打印班组", { exact: true }).selectOption("刷新组");
@@ -306,9 +324,16 @@ try {
   await put({ ...refreshSample, people: refreshedPeople });
   await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
   assert.equal(await localDays.inputValue(), "21.5", "同册减少人员也不能丢失月表编辑");
+  await put({ ...refreshSample, people: refreshedPeople, year: 2027, years: [2026, 2027] });
+  await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
+  await page.getByRole("heading", { name: "2026年11月考勤", exact: true }).waitFor();
+  assert.equal(await localDays.inputValue(), "21.5", "同册其他人切年后不能丢掉月表草稿");
   const saved = page.waitForResponse((response) => response.url().endsWith("/api/ledger") && response.request().method() === "PUT" && response.status() === 200);
   await page.getByRole("button", { name: "保存本月", exact: true }).click();
   await saved;
+  const savedMonth = await (await ctx.request.get("/api/ledger")).json();
+  assert.equal(savedMonth.attendance.find((row) => row.year === 2026 && row.id === "q-a0").days, 21.5);
+  assert.ok(!savedMonth.attendance.some((row) => row.year === 2027), "旧月草稿不能写入其他年度");
   const changedRows = refreshSample.attendance.map((row) => row.id === "q-a0" ? { ...row, days: 20.5 } : row);
   await put({ ...refreshSample, people: [...refreshedPeople, extraPerson], attendance: changedRows });
   await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
@@ -329,6 +354,50 @@ try {
   text = await print("按班组打印考勤");
   assert.ok(text.includes("22.5") && text.includes("含未保存"), "失败恢复不能丢修改或永久禁用打印");
   report.push({ scenario: "same-book-refresh-and-failed-pull", passed: true });
+  const duplicated = { ...sample, attendance: [...attendance, { ...attendance[0], id: "same-person-extra", days: 4 }] };
+  await load(duplicated, "/attendance");
+  await page.getByRole("button", { name: /^11月/ }).first().click();
+  const repeated = page.getByRole("checkbox", { name: `选择 ${names[0]}`, exact: true });
+  assert.equal(await repeated.count(), 2);
+  await repeated.first().check();
+  assert.equal(await repeated.last().isChecked(), false);
+  const secondDay = page.locator(".no-print tbody tr").filter({ hasText: names[1] }).getByRole("spinbutton").first();
+  await secondDay.fill("-1");
+  await page.getByRole("button", { name: /^删除所选/ }).click();
+  assert.equal(await repeated.count(), 2, "非法草稿不能随删除落盘");
+  await page.getByRole("button", { name: `移出 ${names[0]}`, exact: true }).first().click();
+  assert.equal(await repeated.count(), 2);
+  await secondDay.fill("11");
+  const written = page.waitForResponse((r) => r.request().method() === "PUT" && r.url().endsWith("/api/ledger") && r.status() === 200);
+  await page.getByRole("button", { name: /^删除所选/ }).click();
+  await written;
+  const latest = await (await ctx.request.get("/api/ledger")).json();
+  assert.deepEqual(latest.attendance.map((r) => r.id).sort(), duplicated.attendance.filter((r) => r.id !== attendance[0].id).map((r) => r.id).sort());
+  assert.equal(latest.attendance.find((r) => r.id === attendance[1].id).days, 11);
+  await prepareRefresh();
+  await secondDay.fill("12");
+  await put({ ...latest, attendance: latest.attendance.map((row) => row.id === attendance[1].id ? { ...row, days: 15 } : row) });
+  await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
+  assert.equal(await secondDay.inputValue(), "12", "服务器异动时保留本地草稿");
+  assert.ok(await page.getByRole("button", { name: "保存本月", exact: true }).isDisabled());
+  await page.getByRole("button", { name: "载入最新月表" }).click();
+  assert.equal(await secondDay.inputValue(), "15");
+  report.push({ scenario: "distinct-month-rows-negative-remove-and-concurrent-edit", passed: true });
+  const printGroup = page.getByRole("combobox", { name: "打印班组", exact: true });
+  await printGroup.selectOption("乙组");
+  await page.getByRole("button", { name: `移出 ${names[2]}`, exact: true }).click();
+  await page.waitForFunction(() => document.querySelector('select[aria-label="打印班组"]')?.selectedIndex === 0);
+  text = await print("按班组打印考勤");
+  assert.ok(text.includes(names[1]) && !text.includes(names[2]), "所选班组最后一行移除后，打印范围与全部班组下拉同步");
+  report.push({ scenario: "last-member-of-month-print-group-removed", passed: true });
+  const picker = page.getByRole("combobox", { name: "选择加入月表的人员" });
+  await picker.selectOption(names[2]);
+  const current = await (await ctx.request.get("/api/ledger")).json();
+  await put({ ...current, people: current.people.filter((p) => p.name !== names[2]) });
+  await page.evaluate(() => window.__pullLedger({ discardLocal: true }));
+  assert.equal(await picker.inputValue(), "");
+  assert.ok(await page.getByRole("button", { name: "加入", exact: true }).isDisabled(), "不能从旧选项加入已删除人员");
+  report.push({ scenario: "removed-person-cleared-from-month-add-picker", passed: true });
   const longName = "长姓名测试工友甲";
   await load({ ...sample, people: [{ ...people[0], name: longName, team: "超长名称班组核对测试", dailyWage: 456789 }], attendance: [{ ...attendance[0], name: longName, remark: "现场核对备注及工时调整说明。".repeat(12) }], payments: [] });
   await range();
@@ -441,6 +510,15 @@ try {
   assert.equal(dialogs, 0, "只读拖放不应询问上传");
   assert.equal(uploads, 0, "只读拖放不应发起影像上传");
   assert.equal(writes, 0, "查询与打印不能写台账");
+  await readPage.goto("/attendance", { waitUntil: "networkidle" });
+  await readPage.getByRole("button", { name: /^11月/ }).first().click();
+  const readDays = readPage.locator(".no-print tbody input[type=number]").first();
+  assert.ok(await readDays.isVisible());
+  assert.equal(await readDays.isEditable(), false);
+  assert.equal(await readPage.getByRole("button", { name: "加入全部在册" }).count(), 0);
+  await readPage.getByRole("button", { name: "按班组打印考勤", exact: true }).click();
+  await readPage.waitForFunction(() => window.__printed);
+  assert.equal(writes, 0);
   await readonly.close();
   report.push({ scenario: "readonly-query-print-no-write", passed: true });
   // 用户核对场景：不同月份必须能分别看数，不能只给一行区间总数。

@@ -1,4 +1,5 @@
 import * as React from "react";
+import { toast } from "sonner";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { Input } from "~/components/ui/input";
 import { Need, useCan, useCanSave } from "~/components/can";
@@ -15,6 +16,7 @@ import { attendanceDocBelong, insuranceContractFiles, type PolicyFileOwner } fro
 import { useApp } from "~/lib/store";
 import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import { currentBookOwnerKey } from "~/lib/book-request";
+import { blockedWrite } from "~/lib/readonly";
 
 function safeBase(s: string) {
   return (s || "").replace(/[\\/:*?"<>|]/g, "").replace(/\s+/g, "").trim() || "未命名";
@@ -23,25 +25,51 @@ function safeBase(s: string) {
 function FilesPage() {
   // 只读账号：影像资料页只留查看/下载/复制，替换与删除按钮隐藏（1.8.7）
   const canEditFile = useCanSave("files.edit");
+  const canViewAttendance = useCan("attendance.view");
+  const canViewContracts = useCan("contracts.view");
+  const canEditAttendance = useCanSave("attendance.edit");
+  const canEditContracts = useCanSave("contracts.edit");
   const canViewInsurance = useCan("insurance.view");
   const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
   const sourceBook = identity === null ? undefined : currentBookOwnerKey();
   const canViewExpense = useCan("expenses.view");
   const {
     year,
-    attendanceDocs,
-    contracts,
-    contractEntries,
-    expenses,
+    attendanceDocs: allAttendanceDocs,
+    contracts: allContracts,
+    contractEntries: allContractEntries,
+    expenses: allExpenses,
     insurancePolicies,
     patchAttendanceDoc,
     removeAttendanceDocs,
     patchContractEntry,
     upsertContract,
   } = useApp();
+  const attendanceDocs = canViewAttendance ? allAttendanceDocs : [];
+  const contracts = canViewContracts ? allContracts : [];
+  const contractEntries = canViewContracts ? allContractEntries : [];
+  const expenses = canViewExpense ? allExpenses : [];
   const [kind, setKind] = React.useState("all");
+  if ((kind === "attendance" && !canViewAttendance) ||
+      (["contract", "report", "invoice", "receipt"].includes(kind) && !canViewContracts) ||
+      (["expense", "payout"].includes(kind) && !canViewExpense) ||
+      (kind === "insurance" && !canViewInsurance)) setKind("all");
   const [scope, setScope] = React.useState("year");
   const [q, setQ] = React.useState("");
+  function fileStillCurrent(row: { source: string; id: string; fileName: string; kind: string }) {
+    if (!identity || identity !== ledgerIdentitySnapshot() || blockedWrite("files.edit", "影像资料")) return false;
+    const state = useApp.getState();
+    if (row.source === "attendance") {
+      if (blockedWrite("attendance.edit", "考勤影像")) return false;
+      if (state.attendanceDocs.some((d) => d.id === row.id && d.fileName === row.fileName)) return true;
+    } else {
+      if (blockedWrite("contracts.edit", "合同影像")) return false;
+      if (row.source === "scan" && state.contracts.some((c) => c.id === row.id && c.scanFileName === row.fileName)) return true;
+      if (row.source === "contract" && state.contractEntries.some((e) => e.id === row.id && e.kind === row.kind && e.fileName === row.fileName)) return true;
+    }
+    toast.error("这份影像的关联记录已变化，请重新核对。");
+    return false;
+  }
   const taken = [
     ...(attendanceDocs || []).map((d: any) => d.fileName),
     ...(contractEntries || []).map((e: any) => e.fileName),
@@ -174,14 +202,18 @@ function FilesPage() {
             <span className="text-xs text-muted">类型</span>
             <select className="field-select mt-1 w-auto" value={kind} onChange={(e) => setKind(e.target.value)}>
               <option value="all">全部</option>
-              <option value="attendance">考勤影像</option>
-              <option value="report">报量单</option>
-              <option value="invoice">电子发票</option>
-              <option value="receipt">收款回单</option>
-              <option value="contract">合同扫描件</option>
+              {canViewAttendance && <option value="attendance">考勤影像</option>}
+              {canViewContracts && <>
+                <option value="report">报量单</option>
+                <option value="invoice">电子发票</option>
+                <option value="receipt">收款回单</option>
+                <option value="contract">合同扫描件</option>
+              </>}
               {canViewInsurance ? <option value="insurance">保险合同</option> : null}
-              <option value="expense">报销凭证</option>
-              <option value="payout">报销打款</option>
+              {canViewExpense && <>
+                <option value="expense">报销凭证</option>
+                <option value="payout">报销打款</option>
+              </>}
             </select>
           </label>
           <label className="text-sm">
@@ -217,7 +249,7 @@ function FilesPage() {
                 </tr>
               ) : null}
               {filtered.map((r: any) => (
-                <tr key={`${r.kind}-${r.id}`} className="border-b border-line last:border-0">
+                <tr key={JSON.stringify([identity, r.kind, r.id])} className="border-b border-line last:border-0">
                   <td className="p-3">{DOC_KIND_LABEL[r.kind]}</td>
                   <td className="p-3">{r.belong}</td>
                   <td className="p-3 font-medium">{r.fileName}</td>
@@ -252,18 +284,19 @@ function FilesPage() {
                       fileName={r.fileName}
                       suggest={r.suggest}
                       taken={taken}
-                      readOnly={!canEditFile}
+                      readOnly={!canEditFile || !identity || !(r.source === "attendance" ? canEditAttendance : canEditContracts)}
+                      canMutate={() => fileStillCurrent(r)}
                       onReplaced={(name) => {
                         if (r.source === "attendance") patchAttendanceDoc(r.id, { fileName: name });
                         else if (r.source === "scan") {
-                          const c = contracts.find((x: any) => x.id === r.id);
+                          const c = useApp.getState().contracts.find((x) => x.id === r.id);
                           if (c) upsertContract({ ...c, scanFileName: name });
                         } else patchContractEntry(r.id, { fileName: name });
                       }}
                       onDeleted={() => {
                         if (r.source === "attendance") removeAttendanceDocs([r.id]);
                         else if (r.source === "scan") {
-                          const c = contracts.find((x: any) => x.id === r.id);
+                          const c = useApp.getState().contracts.find((x) => x.id === r.id);
                           if (c) upsertContract({ ...c, scanFileName: "" });
                         } else patchContractEntry(r.id, { fileName: "" });
                       }}

@@ -2,12 +2,13 @@ import { canManageLedger, livePerms, setLivePerms } from "./perms";
 import { authOp, authStatus } from "./auth";
 import { emptyState, useApp } from "./store";
 import type { BackupBookInput, BackupCounts } from "./backup-book";
-import { bindBookRequest, BOOK_CHANGED_MSG, bookFetch, cachedBookOwner, captureBookRequest, rememberCachedBookOwner, setBookChanging } from "./book-request";
+import { bindBookRequest, BOOK_CHANGED_MSG, bookChanging, bookFetch, cachedBookOwner, captureBookRequest, rememberCachedBookOwner, setBookChanging } from "./book-request";
 import { toast } from "sonner";
 import { nasEnabled, setNasEnabled } from "./nas-flag";
 import { ledgerGzipOn, setLedgerGzip } from "./ledger-gzip-flag";
 import { setBackupKeep } from "./backup-keep";
 import { runMuted, syncMuted } from "./sync-mute";
+import { hasUnsavedChanges } from "./unsaved";
 import { setSyncFailed, setSyncIdle, syncMessageSnapshot, syncStateSnapshot } from "./sync-status";
 import type { LedgerState } from "./types";
 import { LEDGER_SCHEMA_VERSION } from "./types";
@@ -37,16 +38,25 @@ export function subscribeLedgerContext(fn: () => void): () => void {
   contextListeners.add(fn);
   return () => { contextListeners.delete(fn); };
 }
+/** 已提交给本机、尚未收到服务器确认的改动，刷新或关闭标签前仍需保护。 */
+export function hasPendingLedgerSave(): boolean {
+  return dirty && syncReady && nasEnabled();
+}
 /** 批量导入预览所绑定的身份代际；切册发起即失效，不能等 cookie 改变后的拉取完成。 */
 export function ledgerContextSnapshot(): string | null {
   if (transitionDepth > 0 || (nasEnabled() && (!syncReady || pullDepth > 0 || bookBlocked))) return null;
   return `${syncEpoch}:${transitionGeneration}:${pullGen}`;
 }
-/** 本地编辑器绑定账号/台账切换代际；同册重复拉取不重新挂载、丢失未保存输入。 */
+/** 标记本次操作的账号与台账切换代际；切册尝试使已有回调失效。 */
 export function ledgerIdentitySnapshot(): string | null {
   return ledgerContextSnapshot() === null ? null : `${syncEpoch}:${transitionGeneration}`;
 }
-async function duringBookTransition<T>(action: () => Promise<T>): Promise<T> {
+/** 草稿绑定本机当前这份台账。重新鉴权或清册才重置，切册被拒时保留；写入仍须校验操作代际。 */
+export function ledgerDraftIdentitySnapshot(): number {
+  return syncEpoch;
+}
+async function duringBookTransition(action: () => Promise<BookTransitionResult>): Promise<BookTransitionResult> {
+  if (bookChanging()) return { status: "failed", reason: "正在切换台账或退出登录，请稍后再试。" };
   transitionDepth++;
   setBookChanging(true);
   transitionGeneration++;
@@ -88,6 +98,10 @@ let bookChangedElsewhere = false;
  */
 let pullGen = 0;
 let appliedPullGen = -1;
+/** 切册和重连只有真正应用了本次快照（含明确空册）才能开放编辑。 */
+export function currentPullApplied(): boolean {
+  return appliedPullGen === pullGen;
+}
 /** 拉取串行队列（与 pushQueue 对称）：同一时刻只有一个拉取在飞，避免同册两次拉取乱序落地 */
 let pullQueue: Promise<void> = Promise.resolve();
 /** 在途拉取的中断句柄：作废代际时顺手中断它，省掉切册后白等一个慢响应（拿不到也不影响正确性） */
@@ -224,6 +238,7 @@ export function dropLocalLedger(reason: string): void {
   const accessHash = useApp.getState().accessHash;
   applyRemote(() => useApp.getState().setAll({ ...emptyState(), accessHash, uiStyle }));
   dirty = false;
+  contextChanged();
   failedNotified = false;
   ledgerRevision = "";
   // 换了账号/台账：那条「未同步」提示说的是上一本的事，必须收掉
@@ -309,16 +324,19 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
       }
       return;
     }
-    bookBlocked = false;
-    bookChangedElsewhere = false;
     const revision = r.headers.get("x-ledger-revision") || "";
     const j = await r.json();
     if (stale()) return;
+    if (j?.empty !== true && !Array.isArray(j?.people)) throw new Error("未收到有效台账");
+    bookBlocked = false;
+    bookChangedElsewhere = false;
     if (opts.discardLocal && localEdit !== editAtStart) {
       syncFailed("读取期间又有新的本机改动，请核对后重试同步。");
       return;
     }
-    if (j.empty) {
+    // 同册刷新时保留正在编辑的年月。换册和首次载入必须采用目标册的年度。
+    const draftYear = !transitionDepth && !opts.seed && hasUnsavedChanges() ? useApp.getState().year : undefined;
+    if (j.empty === true) {
       // 服务器上这本台账还没有数据
       if (opts.seed) {
         // 只在一开始的「把本机旧数据升级进当前台账」这条路允许写入；这里是有意为之，放行
@@ -340,19 +358,19 @@ async function pullNasLedgerOnce(gen: number, opts: PullNasLedgerOptions): Promi
       if (stale()) return;
       ledgerRevision = revision;
       // 新建 / 切换过来的空台账：清掉上一本台账的残留数据，等用户真正改动时再落盘
-      applyRemote(() => useApp.getState().setAll({ ...emptyState(), uiStyle: useApp.getState().uiStyle }));
+      const empty = emptyState();
+      applyRemote(() => useApp.getState().setAll({ ...empty, year: draftYear ?? empty.year, uiStyle: useApp.getState().uiStyle }));
       appliedPullGen = gen;
       syncOk();
       return;
     }
-    if (!j.people || !Array.isArray(j.people)) return;
     if (!opts.discardLocal && !confirmDiscardLocal("重新加载服务器上的台账")) return;
     if (stale()) return;
     ledgerRevision = revision;
     applyRemote(() =>
       useApp.getState().setAll({
         schemaVersion: j.schemaVersion || LEDGER_SCHEMA_VERSION,
-        year: j.year || 2026,
+        year: draftYear ?? (j.year || 2026),
         years: j.years || [j.year || 2026],
         teams: j.teams || [],
         people: j.people,
@@ -417,6 +435,7 @@ function syncOk(edit = localEdit): void {
   if (edit !== localEdit) return;
   failedNotified = false;
   dirty = false;
+  contextChanged();
   setSyncIdle();
 }
 
@@ -642,24 +661,48 @@ async function flushBeforeTransition(what: string, ask: AskFn): Promise<"ok" | "
   return go ? "ok" : "cancelled";
 }
 
+/** 退出请求失败时仍在原会话，不能提前作废编辑器或停掉自动保存。 */
+export async function logoutNasAccount(): Promise<boolean> {
+  if (bookChanging()) throw new Error("正在切换台账或退出登录，请稍后再试。");
+  setBookChanging(true);
+  try {
+    if ((await flushBeforeTransition("退出登录", askConfirm)) === "cancelled") return false;
+    await authOp("logout");
+    pauseNasSync();
+    return true;
+  } finally {
+    setBookChanging(false);
+  }
+}
+
+function bookEntryFailed(reason: string): BookTransitionResult {
+  // 身份切换已经生效。不能恢复旧册，也不能把刚清空的缓存当成一套可编辑的新册。
+  bookBlocked = true;
+  setLivePerms([]);
+  if (typeof window !== "undefined") window.dispatchEvent?.(new Event("gongdi-book-unavailable"));
+  return { status: "failed", reason };
+}
+
 /**
  * 切到目标册之后的统一一步（G1 的核心顺序，别再让调用点各记一套）：
  * 作废在途拉取 → 记下新的缓存归属 → 清空本机（不许留上一册的残留）→ 拉目标册。
  */
-async function enterBookAfterTransition(what: string): Promise<string> {
+async function enterBookAfterTransition(what: string, expectedId?: string): Promise<BookTransitionResult> {
   invalidateInFlightPulls(what);
   const s = await authStatus().catch(() => null);
   const bookId = String(s?.bookId || "");
-  if (s?.user && bookId) {
-    setLivePerms(s.persist ? s.perms || ["*"] : ["*"]);
-    setCacheOwner(String(s.user?.id || ""), bookId);
+  if (!s?.persist || !s.user?.id || !bookId || (expectedId && expectedId !== bookId)) {
+    dropLocalLedger(what);
+    return bookEntryFailed("服务器已处理台账操作，但未能确认当前台账，请重新连接。");
   }
+  setLivePerms(s.perms || []);
+  setCacheOwner(s.user.id, bookId);
   dropLocalLedger(what);
-  if (!s?.user || !bookId) { bookBlocked = true; return ""; }
   bookBlocked = true;
   bookChangedElsewhere = false;
   await pullNasLedger();
-  return bookId;
+  if (!currentPullApplied()) return bookEntryFailed("服务器已处理台账操作，但未能读取当前台账，请重新连接。");
+  return { status: "ok", bookId };
 }
 
 /**
@@ -681,7 +724,7 @@ async function switchBookOnce(id: string, opts: { action?: string; ask?: AskFn }
   } catch (err) {
     return { status: "failed", reason: err instanceof Error ? err.message : `${what}失败` };
   }
-  return { status: "ok", bookId: await enterBookAfterTransition(`${what} ${id}`) };
+  return enterBookAfterTransition(`${what} ${id}`, id);
 }
 
 /**
@@ -695,19 +738,20 @@ async function createBookAndEnterOnce(name: string, opts: { action?: string; ask
   const what = opts.action || "新建台账";
   const ask = opts.ask || askConfirm;
   if ((await flushBeforeTransition(what, ask)) === "cancelled") return { status: "cancelled" };
+  let createdId: string | undefined;
   try {
-    await authOp("createBook", { name });
+    createdId = (await authOp("createBook", { name })).bookId;
   } catch (err) {
     // 普通成员自建有数量上限：服务端 400 的文案原样带回，调用方 toast 出来（1.8.9）
     return { status: "failed", reason: err instanceof Error ? err.message : `${what}失败` };
   }
-  return { status: "ok", bookId: await enterBookAfterTransition(what) };
+  return enterBookAfterTransition(what, createdId);
 }
 
 /**
  * **删除一套台账**（唯一入口）。
  *
- * 删的正好是当前这本时：必须先 flush（本机改动只在当前册里有意义），删完作废在途拉取 + 清本机 + 拉
+ * 删除可能改变当前台账，必须先 flush（本机改动只在当前册里有意义），删完作废在途拉取 + 清本机 + 拉
  * 服务器指定的下一本 —— 否则屏幕上还是已删册的数据，一次自动保存又会把它写回去。
  * 删的是别的册子且当前册没变：本机数据照旧（只作废在途拉取，免得删册期间回来的旧响应把已删的东西画回屏幕）。
  */
@@ -719,7 +763,8 @@ async function deleteBookOnce(id: string, opts: { action?: string; ask?: AskFn }
   const ask = opts.ask || askConfirm;
   const before = await authStatus().catch(() => null);
   const currentBefore = String(before?.bookId || "");
-  if (currentBefore === id && (await flushBeforeTransition(`${what}（当前这一本）`, ask)) === "cancelled")
+  if (!currentBefore) return { status: "failed", reason: "未能确认当前台账，请重新连接后再删除。" };
+  if ((await flushBeforeTransition(currentBefore === id ? `${what}（当前这一本）` : what, ask)) === "cancelled")
     return { status: "cancelled" };
   try {
     await authOp("deleteBook", { id });
@@ -732,7 +777,7 @@ async function deleteBookOnce(id: string, opts: { action?: string; ask?: AskFn }
     invalidateInFlightPulls(what);
     return { status: "ok", bookId: currentAfter };
   }
-  return { status: "ok", bookId: await enterBookAfterTransition(what) };
+  return enterBookAfterTransition(what, currentAfter);
 }
 
 /**
@@ -779,7 +824,7 @@ export async function startNasSync(): Promise<boolean> {
   if (subscribed) return nasEnabled();
   subscribed = true;
   const tick = () => {
-    if (!syncReady || !nasEnabled()) return;
+    if (!dirty || !syncReady || !nasEnabled()) return;
     // 拉取还没结束时再等一轮，避免把上一本台账的状态推给新台账
     if (pullDepth > 0) {
       saveTimer = window.setTimeout(tick, 500);
@@ -793,7 +838,10 @@ export async function startNasSync(): Promise<boolean> {
     if (syncMuted()) return;
     if (!syncReady || !nasEnabled()) return;
     localEdit += 1;
-    dirty = true;
+    if (!dirty) {
+      dirty = true;
+      contextChanged();
+    }
     window.clearTimeout(saveTimer);
     saveTimer = window.setTimeout(tick, 500);
   });

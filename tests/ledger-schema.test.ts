@@ -40,6 +40,11 @@ test("拒绝 {}：不能靠一次空写入把整本台账清掉", () => {
   assert.match(String(validateLedgerPayload({})), /不像台账/);
 });
 
+test("拒绝把空册、不可读标志写入台账", () => {
+  assert.match(String(validateLedgerPayload({ ...ok, empty: true })), /empty/);
+  assert.match(String(validateLedgerPayload({ ...ok, unreadable: true })), /unreadable/);
+});
+
 test("拒绝错形状：people 不是数组、名字不是字符串", () => {
   assert.match(String(validateLedgerPayload({ ...ok, people: { 张三: true } })), /people/);
   assert.match(String(validateLedgerPayload({ ...ok, people: [{ id: "p1", name: 123 }] })), /people/);
@@ -56,6 +61,11 @@ test("拒绝坏的明细类型（合同流水 kind 必须是三种之一）", ()
 test("数字字符串放行（老数据/Excel 导入历史），非数字拒绝", () => {
   assert.equal(validateLedgerPayload({ ...ok, payments: [{ owner: "张三", amount: "10000" }] }), null);
   assert.match(String(validateLedgerPayload({ ...ok, payments: [{ owner: "张三", amount: "abc" }] })), /payments/);
+  assert.equal(validateLedgerPayload({ ...ok, payments: [{ owner: "合成甲", amount: "１，０００.50" }] }), null);
+  for (const amount of [null, "", "  ", false, [], [100], "6,7", "1 2", "0x10"]) {
+    assert.match(String(validateLedgerPayload({ ...ok, payments: [{ owner: "张三", amount }] })), /payments/);
+    assert.match(String(validateLedgerPayload({ ...ok, expenses: [{ name: "报销", amount }] })), /expenses/);
+  }
 });
 
 test("未知字段放行（向后兼容：老客户端多发字段不能被拒）", () => {

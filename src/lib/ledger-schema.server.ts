@@ -7,15 +7,15 @@
  *
  * 设计取舍：
  * - **只校验结构**，不校验业务规则（业务规则仍在客户端，见开发规范第 4 节）。
- * - 数值字段用 coerce：老数据/导入数据里出现 "300" 这种数字字符串是可能的，不能因此拒绝保存。
+ * - 数值字段允许明确的数字字符串，读取和校验使用相同的解析规则。
  * - 未知字段一律放行（`.passthrough()`），向后兼容：老版本客户端多发字段不该被拒。
  * - 校验只用于**拒绝明显坏掉的写入**；通过后写的仍是原始 body（不做转换，避免悄悄改数据）。
  */
 import { z } from "zod";
 import { TEAM_NAME_LIMIT } from "./teams";
+import { parseLedgerNumber } from "./ledger-numbers";
 
-/** coerce：接受数字或数字字符串，拒绝 "abc" / null / undefined */
-const num = z.coerce.number().finite();
+const num = z.union([z.number().finite(), z.string().refine((v) => parseLedgerNumber(v) !== null, "请填写有效数字")]);
 const str = z.string();
 
 const person = z.object({ id: str, name: str }).passthrough();
@@ -50,6 +50,9 @@ const TELLTALE_KEYS = [
 
 export const ledgerPayloadSchema = z
   .object({
+    // 只允许读接口生成空册/坏册标志，不能把它们写进真实台账。
+    empty: z.literal(false).optional(),
+    unreadable: z.literal(false).optional(),
     schemaVersion: num.optional(),
     year: num.optional(),
     years: z.array(num).optional(),

@@ -21,6 +21,7 @@ import {
   confirmLeaveUnsaved,
   hasUnsavedChanges,
   leaveQuestion,
+  subscribeUnsaved,
   unsavedMessage,
 } from "../src/lib/unsaved";
 
@@ -61,11 +62,40 @@ test("登记 dirty 后：选「继续编辑」不放行、登记保留", () => {
   assert.equal(hasUnsavedChanges(), true, "继续编辑时不能把登记清掉");
 });
 
-test("登记 dirty 后：选「丢弃并离开」才放行，并清掉登记", () => {
+test("同意离开后换册可能失败，实际离开或保存前继续保护草稿", () => {
   stubConfirm(true);
-  armUnsaved({}, "本月考勤有未保存的修改，离开就会丢失");
+  const token = {};
+  armUnsaved(token, "本月考勤有未保存的修改，离开就会丢失");
   assert.equal(confirmLeaveUnsaved(), true);
+  assert.equal(hasUnsavedChanges(), true);
+  const calls = stubConfirm(false);
+  assert.equal(confirmLeaveUnsaved(), false);
+  assert.equal(calls.length, 1);
+  clearUnsaved(token);
   assert.equal(hasUnsavedChanges(), false);
+});
+
+test("两个草稿同时打开只问一次，关闭其中一个仍保护另一个", () => {
+  const month = {};
+  const dialog = {};
+  const active: boolean[] = [];
+  const unsubscribe = subscribeUnsaved(() => active.push(hasUnsavedChanges()));
+  try {
+    armUnsaved(month, "考勤草稿");
+    armUnsaved(dialog, "弹窗草稿");
+    armUnsaved(dialog, "弹窗草稿");
+    const calls = stubConfirm(false);
+    assert.equal(confirmLeaveUnsaved(), false);
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /考勤草稿\n弹窗草稿/);
+    clearUnsaved(dialog);
+    assert.equal(hasUnsavedChanges(dialog), false);
+    assert.equal(unsavedMessage(), "考勤草稿");
+    clearUnsaved(month);
+    assert.deepEqual(active, [true, false]);
+  } finally {
+    unsubscribe();
+  }
 });
 
 test("问话文案：具体到「谁的什么会丢」+「继续编辑 / 丢弃并离开」两个选项", () => {
@@ -96,6 +126,7 @@ test("静态守卫：考勤页必须接上统一拦截（不是页内自己写 w
   assert.match(src, /const UNSAVED_MSG = "本月考勤有未保存的修改，离开就会丢失"/, "提示要说清楚会丢什么");
   // 只读账号不该被拦：dirty 要按「能不能保存」门控
   assert.match(src, /useUnsavedChanges\(monthDirty, UNSAVED_MSG, canEditMonth\)/, "只读账号不拦");
+  assert.match(src, /if \(!confirmLeaveUnsaved\(\)\) return;\s*setMonthDirty\(false\);\s*action\(\)/, "仅在确认离开之后清理已关闭月表的登记");
   assert.match(src, /setMonthDirty\(Boolean\(d\) && canEditMonth\)/, "读不了盘的账号不进入 dirty");
   // 老的页内写法（自己的 dirty ref + 自己的 confirm）必须消失，否则就有两套判定。
   // 负向守卫命中 0 处也是绿的 → 先用坏样本证明这两条正则抓得到（1.8.14 专家评审 C2 自检）
@@ -117,8 +148,10 @@ test("静态守卫：统一拦截同时盖住路由跳转（useBlocker）与刷�
   const src = await readFile(repo("src/components/unsaved-guard.tsx"), "utf8");
   assert.match(src, /useBlocker\(/, "路由跳转（底部导航/左侧导航/返回）必须被拦");
   assert.match(src, /shouldBlockFn: \(\) => hasUnsavedChanges\(\) && !confirmLeaveUnsaved\(\)/, "拦截要走同一处问答");
-  assert.match(src, /enableBeforeUnload: \(\) => hasUnsavedChanges\(\)/, "刷新 / 关标签必须被拦");
+  assert.match(src, /enableBeforeUnload: \(\) => hasUnsavedChanges\(\) \|\| hasPendingLedgerSave\(\)/, "刷新或关标签必须保护草稿和待同步改动");
   assert.match(src, /disabled: !armed/, "没有未保存改动时不注册拦截");
+  const shell = await readFile(repo("src/components/shell.tsx"), "utf8");
+  assert.match(shell, /useUnsavedNavigation\(\);/, "各路由必须共用应用外壳的一处拦截");
 });
 
 test("静态守卫：换台账 / 换年份 / 新建台账也要先问一句（同一处问答）", async () => {

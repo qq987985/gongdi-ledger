@@ -8,6 +8,11 @@ import { numOrWarn } from "./num";
 import type { ContractEntry, ContractRecord, EntryKind } from "./types";
 export type { ContractEntry, ContractRecord, EntryKind } from "./types";
 
+/** 手工录入、Excel 导入与备份恢复共用；项目号和名称都允许包含分隔符。 */
+export function contractKey(c: Pick<ContractRecord, "year" | "code" | "name">): string {
+  return JSON.stringify([c.year, (c.code || "").trim(), (c.name || "").trim()]);
+}
+
 export const CONTRACT_STATUSES = [
   "在建",
   "完工",

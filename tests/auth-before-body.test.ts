@@ -41,6 +41,7 @@ const BACKUP = await import("../src/routes/api/backup");
 const DOC = await import("../src/routes/api/doc");
 const PHOTO = await import("../src/routes/api/photo");
 const LEDGER = await import("../src/routes/api/ledger");
+const YEAR = await import("../src/routes/api/year");
 
 type Handler = (ctx: { request: Request }) => Promise<Response>;
 const backupPost = (BACKUP.Route.options.server!.handlers as unknown as { POST: Handler }).POST;
@@ -49,6 +50,7 @@ const docGet = (DOC.Route.options.server!.handlers as unknown as { GET: Handler 
 const docDelete = (DOC.Route.options.server!.handlers as unknown as { DELETE: Handler }).DELETE;
 const photoPut = (PHOTO.Route.options.server!.handlers as unknown as { PUT: Handler }).PUT;
 const ledgerPut = (LEDGER.Route.options.server!.handlers as unknown as { PUT: Handler }).PUT;
+const yearPost = (YEAR.Route.options.server!.handlers as unknown as { POST: Handler }).POST;
 
 async function cookieOf(res: Response): Promise<string> {
   return (res.headers.getSetCookie?.() ?? [])
@@ -121,6 +123,14 @@ test("A4：未登录 PUT /api/ledger 发 2MB body → 401，且 body 从未被�
   assert.equal(r.status, 401);
   await r.arrayBuffer();
   assert.equal(req.bodyUsed, false, "鉴权发生在读 body 之前：body 不该被消费");
+});
+
+test("A4：新增年度先鉴权再读取表单，有权限时仍能新增", async () => {
+  const req = new Request("http://local/api/year", { method: "POST", body: new URLSearchParams({ year: "2027" }) });
+  assert.equal((await yearPost({ request: req })).status, 401);
+  assert.equal(req.bodyUsed, false);
+  const admin = new Request(req, { headers: { cookie: adminCookie, "content-type": "application/x-www-form-urlencoded" } });
+  assert.equal((await yearPost({ request: admin })).status, 303);
 });
 
 test("A4：未登录 POST /api/backup 发 2MB body → 401，且 body 从未被读取", async () => {
@@ -197,6 +207,7 @@ test("A4：上传接口的模块级权限仍然生效（hr 账号传合同影像
 // ───────────────────────── ① 静态守卫：顺序不许改回去 ─────────────────────────
 
 const HANDLERS: { file: string; method: string }[] = [
+  { file: "src/routes/api/year.ts", method: "POST" },
   { file: "src/routes/api/ledger.ts", method: "PUT" },
   { file: "src/routes/api/backup.ts", method: "POST" },
   { file: "src/routes/api/doc.ts", method: "PUT" },
@@ -237,7 +248,7 @@ function bodyReadAt(text: string): number {
   return m ? m.index ?? Number.POSITIVE_INFINITY : Number.POSITIVE_INFINITY;
 }
 
-test("A4 守卫：4 个写接口的鉴权都排在「读 body」之前（顺序被改回去直接红）", async () => {
+test("A4 守卫：5 个写接口的鉴权都排在「读 body」之前（顺序被改回去直接红）", async () => {
   const bad: string[] = [];
   let checked = 0;
   for (const { file, method } of HANDLERS) {
@@ -252,7 +263,7 @@ test("A4 守卫：4 个写接口的鉴权都排在「读 body」之前（顺序�
     checked += 1;
     if (!(a < b)) bad.push(`${file} ${method}（鉴权 @${a}，读 body @${b}）`);
   }
-  expectMinHits("检查到的写接口数", checked, 4, "这 4 个接口是评审点名的：ledger/backup/doc/photo");
+  expectMinHits("检查到的写接口数", checked, 5, "ledger/backup/doc/photo/year");
   assert.deepEqual(bad, [], `这些接口在鉴权之前读了请求体（未登录可灌内存）：\n${bad.join("\n")}`);
 });
 

@@ -7,6 +7,7 @@ import { flushPendingLedger, ledgerContextSnapshot, subscribeLedgerContext } fro
 import { expenseBatchMatches, expensePayoutBatches, expenseReceiptDate, expenseReceiptDateChanges, planDissolveExpensePayout, planExpensePayout, type ExpensePayoutDraft, type ExpensePayoutPlan } from "~/lib/expense-payout";
 import { useApp } from "~/lib/store";
 import type { Expense } from "~/lib/types";
+import { indexRecordsById } from "~/lib/record-identity";
 import { money, uid } from "~/lib/utils";
 
 export interface ExpensePayoutSession {
@@ -35,10 +36,16 @@ export function useExpensePayout(onApplied: () => void) {
   const mounted = React.useRef(true);
   const [undo, setUndo] = React.useState<{ plan: ExpensePayoutPlan; context: string; label: string } | null>(null);
   React.useEffect(() => { mounted.current = true; return () => { mounted.current = false; sessionRef.current = null; }; }, []);
+  // 真实切册会卸载整个 ExpenseLedger。同册恢复后仅允许新操作使用新代际，
+  // 已发出的上传仍持有原对象，回包必须通过 assertSession。
   React.useEffect(() => {
-    sessionRef.current = null;
-    setSession(null);
-    setUndo(null);
+    if (context === null) return;
+    const active = sessionRef.current;
+    if (active && active.context !== context) {
+      sessionRef.current = { ...active, context };
+      setSession(sessionRef.current);
+    }
+    setUndo((last) => last && last.context !== context ? null : last);
   }, [context]);
 
   function open(ids: string[], editingId?: string) {
@@ -55,6 +62,10 @@ export function useExpensePayout(onApplied: () => void) {
     }
     const initial = editingId ? all.filter((row) => row.payoutId === editingId).map((row) => row.id) : ids;
     if (editingId && !initial.length) { toast.error("该批次已变化，请刷新后重新打开"); return; }
+    const byId = indexRecordsById(all);
+    if (initial.some((id) => !byId.get(id))) {
+      toast.error("所选费用已移除或编号异常，请先核对原始记录。"); return;
+    }
     const next = { key: uid(), context: scope, all, ids: initial, ...(editingId ? { editingId } : {}) };
     sessionRef.current = next;
     setSession(next);

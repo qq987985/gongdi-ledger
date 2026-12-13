@@ -1,3 +1,4 @@
+import { indexRecordsById } from "./record-identity";
 import { parseDateYmd } from "./dates";
 import { PAY_METHODS } from "./expense-rules";
 import { numOr, sumQuantity } from "./num";
@@ -108,7 +109,7 @@ export function expensePayoutDraft(rows: readonly Expense[]): ExpensePayoutDraft
 
 function selectedRows(all: readonly Expense[], ids: readonly string[]): Expense[] {
   if (!ids.length) throw new Error("请先选择报销明细");
-  if (new Set(ids).size !== ids.length || ids.some((id) => !id)) throw new Error("所选明细重复或编号无效，请重新选择");
+  if (new Set(ids).size !== ids.length || ids.some((id) => typeof id !== "string" || !id.trim())) throw new Error("所选明细重复或编号无效，请重新选择");
   const selected = new Set(ids);
   const rows = all.filter((row) => selected.has(row.id));
   if (rows.length !== ids.length || new Set(rows.map((row) => row.id)).size !== ids.length) throw new Error("所选明细已变化或被删除，请重新打开");
@@ -199,12 +200,8 @@ function stable(value: unknown): string {
 /** 上传前后及 store 共用 CAS 判据：完整快照一致，且涉及的原批成员一个都不能遗漏。 */
 export function expenseBatchMatches(all: readonly Expense[], before: readonly Expense[], groupId?: string): boolean {
   if (!before.length || before.some((row) => !row.id) || new Set(before.map((row) => row.id)).size !== before.length) return false;
-  const current = new Map<string, Expense>();
-  for (const row of all) {
-    if (current.has(row.id)) return false;
-    current.set(row.id, row);
-  }
-  if (before.some((row) => !current.has(row.id) || stable(current.get(row.id)) !== stable(row))) return false;
+  const current = indexRecordsById(all);
+  if (before.some((row) => !current.get(row.id) || stable(current.get(row.id)) !== stable(row))) return false;
   const groups = new Set(before.map((row) => row.payoutId).filter(Boolean));
   if (groupId) groups.add(groupId);
   for (const id of groups) {

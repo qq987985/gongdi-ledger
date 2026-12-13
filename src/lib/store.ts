@@ -1,10 +1,12 @@
+import { uniqueTargetIds } from "./record-identity";
 import { create } from "zustand";
 import { createJSONStorage, persist } from "zustand/middleware";
 import { uid } from "./utils";
 import { numOrWarn } from "./num";
+import { normalizeLedgerNumbers } from "./ledger-numbers";
 import { normalizeIdDate, parseIdCard } from "./idcard";
 import { derivedYears, nextYear, localToday } from "./dates";
-import { normalizeEntry, splitLegacyReceipts, type ContractEntry, type ContractRecord } from "./contracts";
+import { contractKey, normalizeEntry, splitLegacyReceipts, type ContractEntry, type ContractRecord } from "./contracts";
 import { logOp } from "./audit";
 // 操作记录的前后值（B17，1.8.15）：**唯一实现**在 lib/audit-diff.ts ——
 // 关键改写类动作必须记「改动前 → 改动后」，不许在这里或页面里自己拼字符串
@@ -305,11 +307,11 @@ export interface AppActions {
    * 返回真正写进去的笔数（0 笔时什么都不做）。
    */
   addPayments: (rows: (Omit<Payment, "id"> & { id?: string })[]) => number;
-  patchPayments: (ids: string[], patch: Partial<Payment>) => void;
+  patchPayments: (ids: string[], patch: Partial<Payment>) => boolean;
   replacePayments: (payments: Payment[], detail?: string) => void;
-  removePayment: (id: string) => void;
-  removePayments: (ids: string[]) => void;
-  upsertContract: (c: ContractRecord) => void;
+  removePayment: (id: string) => boolean;
+  removePayments: (ids: string[]) => boolean;
+  upsertContract: (c: ContractRecord) => boolean;
   removeContracts: (ids: string[]) => void;
   addContractEntry: (e: Parameters<typeof normalizeEntry>[0]) => void;
   updateContractEntry: (e: ContractEntry) => void;
@@ -322,7 +324,7 @@ export interface AppActions {
   ) => Expense | false;
   /** 收款批次完整快照 CAS；一次更新整批，不改原明细金额。 */
   applyExpenseBatch: (before: Expense[], after: Expense[], groupId?: string) => boolean;
-  removeExpenses: (ids: string[]) => void;
+  removeExpenses: (ids: string[]) => boolean;
   replaceExpenses: (expenses: Expense[]) => void;
   upsertPolicy: (p: InsurancePolicy) => void;
   removePolicies: (ids: string[]) => void;
@@ -506,7 +508,7 @@ export const useApp = create<AppStore>()(
             name: nameKey(r.name), // 考勤姓名入库统一 trim（A-1）：否则年度表按姓名匹配不到这个人
             allowance: numIn(r.allowance, "考勤.补助"),
             deduction: numIn(r.deduction, "考勤.扣款"),
-            id: uid(),
+            id: r.id || uid(),
             year,
             month,
           }) as AttendanceRow);
@@ -572,7 +574,8 @@ export const useApp = create<AppStore>()(
         return next.length;
       },
       patchPayments: (ids, patch) => {
-        const idset = new Set(ids);
+        const idset = uniqueTargetIds(get().payments, ids);
+        if (!idset) return false;
         const pairs = get()
           .payments.filter((p) => idset.has(p.id))
           .map((p) => ({ before: p, after: { ...p, ...patch, id: p.id } as Payment }));
@@ -585,27 +588,26 @@ export const useApp = create<AppStore>()(
           diffDetail(`${ids.length}条`, batchChanges(pairs, paymentChanges, (p) => nameKey(p.owner))),
           "发放",
         );
+        return true;
       },
       replacePayments: (payments, detail) => {
         set({ payments });
         logOp("导入/替换发放", detail || `${payments.length}条`, "发放");
       },
-      removePayment: (id) => {
-        const p = get().payments.find((x) => x.id === id);
-        set({ payments: get().payments.filter((x) => x.id !== id) });
-        // B17：误删要能凭记录知道删的是哪一笔、多少钱（只记改动前）
-        logOp("删除发放", p ? diffDetail("1条", paymentDeletedChanges([p])) : id, "发放");
-      },
+      removePayment: (id) => get().removePayments([id]),
       removePayments: (ids) => {
-        const rows = get().payments.filter((p) => ids.includes(p.id));
-        set({ payments: get().payments.filter((p) => !ids.includes(p.id)) });
+        const idset = uniqueTargetIds(get().payments, ids);
+        if (!idset) return false;
+        const rows = get().payments.filter((p) => idset.has(p.id));
+        set({ payments: get().payments.filter((p) => !idset.has(p.id)) });
         logOp("删除发放", diffDetail(`${ids.length}条`, paymentDeletedChanges(rows)), "发放");
+        return true;
       },
       upsertContract: (c) => {
         const list = get().contracts;
-        const i = list.findIndex(
-          (x) => x.id === c.id || (c.code && x.code === c.code && x.year === c.year && x.name === c.name),
-        );
+        const i = c.id ? list.findIndex((x) => x.id === c.id) : -1;
+        const key = contractKey(c);
+        if ((i < 0 || contractKey(list[i]) !== key) && list.some((x) => contractKey(x) === key)) return false;
         if (i >= 0) {
           const next = list.slice();
           next[i] = { ...c, id: list[i].id };
@@ -616,6 +618,7 @@ export const useApp = create<AppStore>()(
           set({ contracts: [...list, { ...c, id: c.id || uid() }] });
           logOp("新增合同", c.name, "合同");
         }
+        return true;
       },
       removeContracts: (ids) => {
         set({
@@ -670,7 +673,7 @@ export const useApp = create<AppStore>()(
         const list = get().expenses || [];
         if (session && (!row.id || !expenseEditMatches(list, row.id, session))) return false;
         const current = list.find((item) => item.id === row.id);
-        const peers = new Set(session?.voucherPeers ?? []);
+        const peers = new Set(session?.voucherPeers.map((item) => item.id) ?? []);
         const detail = {
           name: row.name, year: row.year, date: row.date, period: row.period, unit: row.unit, remark: row.remark,
           qty: numIn(row.qty, "报销.数量"),
@@ -706,7 +709,7 @@ export const useApp = create<AppStore>()(
         const peerChanges: { before: Expense; after: Expense }[] = [];
         const collection = list.map((item) => {
           if (item === current) return next;
-          if (!peers.has(item)) return item;
+          if (!peers.has(item.id)) return item;
           const linked = { ...item, voucherId: next.voucherId, voucherFileName: next.voucherFileName };
           peerChanges.push({ before: item, after: linked });
           return linked;
@@ -729,10 +732,14 @@ export const useApp = create<AppStore>()(
         return true;
       },
       removeExpenses: (ids) => {
-        const rows = (get().expenses || []).filter((e) => ids.includes(e.id));
-        set({ expenses: (get().expenses || []).filter((e) => !ids.includes(e.id)) });
+        const list = get().expenses || [];
+        const targets = uniqueTargetIds(list, ids);
+        if (!targets) return false;
+        const rows = list.filter((e) => targets.has(e.id));
+        set({ expenses: list.filter((e) => !targets.has(e.id)) });
         // B17：误删要能凭记录知道删的是哪几笔、谁报的、多少钱（只记改动前）
         logOp("删除报销", diffDetail(`${rows.length}笔`, expenseDeletedChanges(rows)), "报销");
+        return true;
       },
       replaceExpenses: (expenses) => {
         set({ expenses });
@@ -831,12 +838,16 @@ export const useApp = create<AppStore>()(
         }
         return merged.added;
       },
-      setAll: (s) => set({ ...s, schemaVersion: LEDGER_SCHEMA_VERSION, teams: s.teams || [], years: derivedYears(s) }),
+      setAll: (s) => {
+        const ledger = normalizeLedgerNumbers(s);
+        set({ ...ledger, schemaVersion: LEDGER_SCHEMA_VERSION, teams: ledger.teams || [], years: derivedYears(ledger) });
+      },
     }),
     {
       name: "gongdi-ledger-v5",
       version: 11,
       skipHydration: true,
+      merge: (persisted, current) => ({ ...current, ...normalizeLedgerNumbers((persisted ?? {}) as Partial<LedgerState>) }),
       storage: createJSONStorage(() =>
         typeof window === "undefined" ? emptyStorage : ledgerBookStorage,
       ),

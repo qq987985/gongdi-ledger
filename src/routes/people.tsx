@@ -2,7 +2,7 @@ import { ExportLink } from "~/components/export-link";
 import * as React from "react";
 import { CalendarDays, History } from "lucide-react";
 import { toast } from "sonner";
-import { createFileRoute } from "@tanstack/react-router";
+import { createFileRoute, deepEqual } from "@tanstack/react-router";
 import { Button } from "~/components/ui/button";
 import { Input } from "~/components/ui/input";
 import { Label } from "~/components/ui/input";
@@ -21,12 +21,12 @@ import { wageLabel, parseOtRule } from "~/lib/wage";
 import { permLabel } from "~/lib/perms";
 import { blockedWrite } from "~/lib/readonly";
 import { nameKey } from "~/lib/receiver";
-import { confirmBatchDelete, toggleSel, uid } from "~/lib/utils";
+import { confirmBatchDelete, uid } from "~/lib/utils";
 import { useGuardedClose } from "~/lib/confirm-close";
 import { ALL_BUCKETS, bucketRaw, groupBuckets, inBucket } from "~/lib/buckets";
 import { useApp } from "~/lib/store";
 import { availableTeamNames } from "~/lib/teams";
-import { ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
+import { ledgerDraftIdentitySnapshot, ledgerIdentitySnapshot, subscribeLedgerContext } from "~/lib/nas-sync";
 import type { Person, WageHistory } from "~/lib/types";
 
 function emptyWageHistory(): WageHistory {
@@ -69,12 +69,19 @@ function emptyPerson(): Person {
   };
 }
 
+function personEditConflict(people: Person[], original: Person): string {
+  const latest = people.find((p) => p.id === original.id);
+  if (!latest) return "这份人员档案已删除。可复制草稿中的内容后关闭。";
+  if (!deepEqual(latest, original)) return "这份人员档案已修改。可复制草稿中的内容，关闭后重新打开最新档案。";
+  return "";
+}
+
 function PeoplePage() {
   const people = useApp((s) => s.people);
   const registeredTeams = useApp((s) => s.teams);
   const identity = React.useSyncExternalStore(subscribeLedgerContext, ledgerIdentitySnapshot, () => null);
-  const previousIdentity = React.useRef(identity);
-  const [editorIdentity, setEditorIdentity] = React.useState<string | null>(null);
+  const draftIdentity = React.useSyncExternalStore(subscribeLedgerContext, ledgerDraftIdentitySnapshot, () => 0);
+  const [editorDraftIdentity, setEditorDraftIdentity] = React.useState<number | null>(null);
   const [creatingTeam, setCreatingTeam] = React.useState(false);
   const upsert = useApp((s) => s.upsertPerson);
   const addPerson = useApp((s) => s.addPerson);
@@ -83,37 +90,54 @@ function PeoplePage() {
   const [team, setTeam] = React.useState(ALL_BUCKETS);
   const [editing, setEditing] = React.useState<Person | null>(null);
   const [creating, setCreating] = React.useState(false);
-  const [selected, setSelected] = React.useState<string[]>([]);
+  const [selection, setSelection] = React.useState<{ identity: string; ids: Set<string> } | null>(null);
   const [photoTick, setPhotoTick] = React.useState(0);
   // 编辑入口就按权限拦：没有 people.edit（或整本台账写不了）的账号，编辑框点不开、
   // 也不会再出现「已保存」的假象（A 组报告第 17 项）
   const canEditPeople = useCanSave("people.edit") && identity !== null;
   const teamNames = React.useMemo(() => availableTeamNames(registeredTeams, people), [registeredTeams, people]);
-  // 同册刷新保留输入；换台账/账号后清理草稿，保存时还会再核对绑定身份。
-  React.useEffect(() => {
-    if (identity === null) return;
-    if (previousIdentity.current !== identity) {
-      setEditing(null);
-      setCreating(false);
-      setCreatingTeam(false);
-      setEditorIdentity(null);
-      setSelected([]);
-    }
-    previousIdentity.current = identity;
-  }, [identity]);
+  if (editorDraftIdentity !== null && editorDraftIdentity !== draftIdentity) {
+    setEditing(null);
+    setCreating(false);
+    setCreatingTeam(false);
+    setEditorDraftIdentity(null);
+  }
   const names = React.useMemo(() => people.map((p) => p.name), [people]);
   const flags = usePhotoFlags(names, photoTick);
   // 班组下拉：当前人员表里真实存在的桶 + 「未分班组」（班组是必填，但历史/导入数据可能为空；
   // 以前 filter(Boolean) 把这一桶删掉，这些人在「按班组筛选」里选不到）
   const teams = React.useMemo(() => groupBuckets(people.map((p) => p.team), "未分班组"), [people]);
-  const filtered = people.filter((p) => {
+  if (identity !== null && team !== ALL_BUCKETS && !teams.some((option) => option.value === team)) {
+    setTeam(ALL_BUCKETS);
+    setSelection(null);
+  }
+  const filtered = React.useMemo(() => people.filter((p) => {
     if (!inBucket(p.team, team)) return false;
     if (!q.trim()) return true;
     const s = q.trim();
     return [p.name, p.team, p.idCard, p.phone, p.personNo].some((x) => String(x).includes(s));
-  });
+  }), [people, team, q]);
   const pager = usePager("people", filtered, [q, team].join("|"));
   const pageRows = pager.rows;
+  const selected = selection?.identity === identity ? selection.ids : null;
+  const picked = React.useMemo(() => selected ? filtered.filter((p) => selected.has(p.id)).map((p) => p.id) : [], [filtered, selected]);
+  // 翻页保留勾选。筛出或已移除的档案退出选择，恢复原筛选时也不会再被勾上。
+  React.useEffect(() => {
+    if (identity !== null && selected && picked.length < selected.size) {
+      setSelection({ identity, ids: new Set(picked) });
+    }
+  }, [identity, selected, picked]);
+  function selectPeople(ids: string[], checked: boolean) {
+    if (identity === null || ledgerIdentitySnapshot() !== identity) return;
+    setSelection((previous) => {
+      const next = new Set(previous?.identity === identity ? previous.ids : []);
+      for (const id of ids) {
+        if (checked) next.add(id);
+        else next.delete(id);
+      }
+      return { identity, ids: next };
+    });
+  }
   // 打印人员名单的抬头要写清「这一份印的是哪一批人」：当前筛选条件 + 人数（与屏幕上「共 N 条」同值）。
   // 名单直接取筛选中的人员（不是当前这一页）—— 贴墙/交财务要的是整份名单，跟发放页打印全筛选结果同一口径。
   const rosterFilter = [q.trim() ? `搜索「${q.trim()}」` : "", team !== ALL_BUCKETS ? `班组：${bucketRaw(team) || "未分班组"}` : ""]
@@ -123,6 +147,15 @@ function PeoplePage() {
     setEditing(null);
     setCreating(false);
     setPhotoTick((n) => n + 1);
+  }
+  function editorStillCurrent() {
+    if (identity === null || ledgerIdentitySnapshot() !== identity || ledgerDraftIdentitySnapshot() !== editorDraftIdentity) {
+      toast.error("台账正在切换或加载，请稍后重试");
+      return false;
+    }
+    const conflict = editing && !creating ? personEditConflict(useApp.getState().people, editing) : "";
+    if (conflict) toast.error(conflict);
+    return !conflict;
   }
   return (
     <Need perm="people.view">
@@ -157,7 +190,7 @@ function PeoplePage() {
               <Button variant="outline" disabled={!canEditPeople} onClick={() => {
                 if (blockedWrite("people.edit", permLabel("people.edit")) || identity === null) return;
                 closeEditor();
-                setEditorIdentity(identity);
+                setEditorDraftIdentity(draftIdentity);
                 setCreatingTeam(true);
               }}>创建班组</Button>
               <Button
@@ -165,7 +198,7 @@ function PeoplePage() {
                 onClick={() => {
                   if (blockedWrite("people.edit", permLabel("people.edit")) || identity === null) return;
                   setCreatingTeam(false);
-                  setEditorIdentity(identity);
+                  setEditorDraftIdentity(draftIdentity);
                   setCreating(true);
                   setEditing(emptyPerson());
                 }}
@@ -196,23 +229,24 @@ function PeoplePage() {
               </option>
             ))}
           </select>
-          {selected.length > 0 ? (
+          {picked.length > 0 ? (
             <Can perm="people.delete">
               <Button
                 variant="danger"
                 onClick={() => {
                   if (blockedWrite("people.delete", permLabel("people.delete"))) return;
-                  if (!confirmBatchDelete("人员", selected.length, "只删人员档案。考勤、发放记录里的名字还在，照片文件仍在目录里。")) return;
-                  removePeople(selected);
-                  setSelected([]);
-                  toast.success(`已删除 ${selected.length} 人`);
+                  if (identity === null || ledgerIdentitySnapshot() !== identity) return;
+                  if (!confirmBatchDelete("人员", picked.length, "只删当前筛选中已勾选的人员档案。考勤、发放记录里的名字还在，照片文件仍在目录里。")) return;
+                  removePeople(picked);
+                  setSelection(null);
+                  toast.success(`已删除 ${picked.length} 人`);
                 }}
               >
-                删除所选（{selected.length}）
+                删除所选（{picked.length}）
               </Button>
             </Can>
           ) : (
-            <span className="text-xs text-muted">勾选左侧方框可多选删除</span>
+            <span className="text-xs text-muted">可在当前筛选范围内跨页勾选删除</span>
           )}
         </div>
         <WideTable id="people" pager={pager as any}>
@@ -223,12 +257,9 @@ function PeoplePage() {
                   <input
                     type="checkbox"
                     className="size-4"
-                    checked={pageRows.length > 0 && pageRows.every((p) => selected.includes(p.id))}
-                    onChange={(e) => {
-                      const ids = pageRows.map((p) => p.id);
-                      setSelected((s) => (e.target.checked ? [...new Set([...s, ...ids])] : s.filter((id) => !ids.includes(id))));
-                    }}
-                    aria-label="全选人员"
+                    checked={pageRows.length > 0 && pageRows.every((p) => selected?.has(p.id))}
+                    onChange={(e) => selectPeople(pageRows.map((p) => p.id), e.currentTarget.checked)}
+                    aria-label="全选本页人员"
                   />
                 </th>
                 <th className="p-3">操作</th>
@@ -264,15 +295,15 @@ function PeoplePage() {
                 return (
                   <tr
                     key={p.id}
-                    className={`border-b border-line last:border-0 hover:bg-accent-soft ${selected.includes(p.id) || editing?.id === p.id ? "bg-accent-soft" : ""}`}
-                    onClick={() => setSelected((s) => toggleSel(s, p.id, !s.includes(p.id)))}
+                    className={`border-b border-line last:border-0 hover:bg-accent-soft ${selected?.has(p.id) || editing?.id === p.id ? "bg-accent-soft" : ""}`}
+                    onClick={() => selectPeople([p.id], !selected?.has(p.id))}
                   >
                     <td className="p-3" onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
                         className="size-4"
-                        checked={selected.includes(p.id)}
-                        onChange={(e) => setSelected((s) => toggleSel(s, p.id, e.target.checked))}
+                        checked={selected?.has(p.id) ?? false}
+                        onChange={(e) => selectPeople([p.id], e.currentTarget.checked)}
                       />
                     </td>
                     <td className="p-3" onClick={(e) => e.stopPropagation()}>
@@ -285,7 +316,7 @@ function PeoplePage() {
                         onClick={() => {
                           if (blockedWrite("people.edit", permLabel("people.edit"))) return;
                           if (identity === null) return;
-                          setEditorIdentity(identity);
+                          setEditorDraftIdentity(draftIdentity);
                           setEditing(p);
                         }}
                       >
@@ -315,7 +346,7 @@ function PeoplePage() {
                         onClick={() => {
                           if (blockedWrite("people.edit", permLabel("people.edit"))) return;
                           if (identity === null) return;
-                          setEditorIdentity(identity);
+                          setEditorDraftIdentity(draftIdentity);
                           setEditing(p);
                         }}
                       >
@@ -328,11 +359,13 @@ function PeoplePage() {
             </tbody>
           </table>
         </WideTable>
-        {creatingTeam && editorIdentity !== null ? <TeamEditor identity={editorIdentity} onClose={() => setCreatingTeam(false)} /> : null}
-        {editing && editorIdentity !== null ? (
+        {creatingTeam ? <TeamEditor identity={identity ?? ""} onClose={() => setCreatingTeam(false)} /> : null}
+        {editing ? (
           <PersonEditor
+            key={editing.id}
             person={editing}
-            identity={editorIdentity}
+            identity={identity ?? ""}
+            conflict={creating || identity === null ? "" : personEditConflict(people, editing)}
             teamNames={teamNames}
             creating={creating}
             refresh={photoTick}
@@ -342,9 +375,9 @@ function PeoplePage() {
               // 只读账号在入口就被拦（编辑按钮已禁用），这里再兜一层：
               // 宁可什么都不做 + 明确提示，也绝不弹「已保存」（A 组报告第 17 项）
               if (blockedWrite("people.edit", permLabel("people.edit"))) return false;
-              if (ledgerIdentitySnapshot() !== editorIdentity) { toast.error("台账正在切换或加载，请稍后重试"); return false; }
+              if (!editorStillCurrent()) return false;
               if (creating) {
-                if (people.some((person) => nameKey(person.name) === nameKey(p.name))) {
+                if (useApp.getState().people.some((person) => nameKey(person.name) === nameKey(p.name))) {
                   toast.error("已有同名人员，请改名或直接编辑原记录");
                   return false;
                 }
@@ -359,10 +392,10 @@ function PeoplePage() {
             }}
             onDelete={() => {
               if (blockedWrite("people.delete", permLabel("people.delete"))) return;
-              if (ledgerIdentitySnapshot() !== editorIdentity) return;
               if (!confirmBatchDelete("人员", 1, `将删除 ${editing.name} 的档案。考勤和发放记录里的名字还在。`)) return;
+              if (!editorStillCurrent()) return;
               removePeople([editing.id]);
-              setSelected((s) => s.filter((id) => id !== editing.id));
+              selectPeople([editing.id], false);
               toast.success(`已删除 ${editing.name}`);
               closeEditor();
             }}
@@ -420,6 +453,7 @@ function personForm(person: Person): Person {
 function PersonEditor({
   person,
   identity,
+  conflict,
   teamNames,
   creating,
   refresh = 0,
@@ -430,6 +464,7 @@ function PersonEditor({
 }: {
   person: Person;
   identity: string;
+  conflict: string;
   teamNames: string[];
   creating: boolean;
   refresh?: number;
@@ -452,9 +487,13 @@ function PersonEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [person.id]);
   // 编辑框里的「保存 / 删除」也要按权限禁用：只读账号连点都不该点得动
-  const canEditSelf = useCanSave("people.edit") && ledgerIdentitySnapshot() === identity;
+  const current = !conflict && ledgerIdentitySnapshot() === identity;
+  const canEditSelf = useCanSave("people.edit") && current;
+  const canDeleteSelf = useCanSave("people.delete") && current;
   const { markDirty, resetDirty, requestClose } = useGuardedClose(onClose);
+  const dialogRef = React.useRef<HTMLDivElement>(null);
   function set<K extends keyof Person>(k: K, v: Person[K]) {
+    if (form[k] !== v) markDirty();
     setForm((f) => ({ ...f, [k]: v }));
   }
   function onId(idCard: string) {
@@ -516,8 +555,27 @@ function PersonEditor({
     if (onSave(next) !== false) resetDirty();
   }
   React.useEffect(() => {
+    const opener = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (opener instanceof HTMLElement && opener.isConnected) opener.focus({ preventScroll: true });
+    };
+  }, []);
+  React.useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const dialog = dialogRef.current;
+      if (!dialog || document.querySelector("[data-modal]")) return;
       if (e.key === "Escape") requestClose();
+      if (e.key !== "Tab") return;
+      const controls = [...dialog.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], [tabindex='0']")]
+        .filter((control) => !control.matches(":disabled") && control.tabIndex >= 0 && control.getClientRects().length > 0);
+      const first = controls[0];
+      const last = controls.at(-1);
+      const active = document.activeElement;
+      if (!first || !dialog.contains(active) || (e.shiftKey ? active === first || active === dialog : active === last)) {
+        e.preventDefault();
+        (e.shiftKey ? last ?? dialog : first ?? dialog).focus();
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -525,15 +583,20 @@ function PersonEditor({
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center bg-ink/35 p-0 md:items-center md:p-6" onClick={requestClose}>
       <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="person-editor-title"
+        tabIndex={-1}
         className="max-h-[calc(100dvh-4rem)] w-full max-w-3xl overflow-y-auto rounded-t-xl bg-surface p-5 shadow-panel md:max-h-[calc(100dvh-3rem)] md:rounded-xl"
         onClick={(e) => e.stopPropagation()}
         onChange={markDirty}
       >
         <div className="flex items-center justify-between">
-          <h2 className="font-display text-lg font-semibold">{creating ? "新增人员" : form.name}</h2>
+          <h2 id="person-editor-title" className="font-display text-lg font-semibold">{creating ? "新增人员" : form.name || "编辑人员"}</h2>
           <div className="flex items-center gap-2">
             {!creating ? (
-              <Button variant="danger" size="sm" disabled={!canEditSelf} onClick={() => onDelete?.()}>
+              <Button variant="danger" size="sm" disabled={!canDeleteSelf} onClick={() => onDelete?.()}>
                 删除
               </Button>
             ) : null}
@@ -554,6 +617,7 @@ function PersonEditor({
             </button>
           </div>
         </div>
+        {conflict && <p role="alert" className="mt-3 rounded-md bg-warn-bg p-2 text-sm text-warn">{conflict}</p>}
         <div className="mt-4 grid gap-3 md:grid-cols-2">
           <Field label="姓名" required error={tried ? errors.name : ""}>
             <Input value={form.name} onChange={(e) => set("name", e.target.value)} aria-required />
@@ -643,7 +707,7 @@ function PersonEditor({
               size="sm"
               onClick={() => {
                 const history = [...(form.wageHistory || []), emptyWageHistory()];
-                setForm((f) => ({ ...f, wageHistory: history }));
+                set("wageHistory", history);
               }}
             >
               添加工资记录
@@ -665,7 +729,7 @@ function PersonEditor({
                       onChange={(e) => {
                         const history = [...(form.wageHistory || [])];
                         history[i] = { ...h, fromDate: e.target.value };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -676,7 +740,7 @@ function PersonEditor({
                       onChange={(v) => {
                         const history = [...(form.wageHistory || [])];
                         history[i] = { ...h, payType: v };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -690,7 +754,7 @@ function PersonEditor({
                         const history = [...(form.wageHistory || [])];
                         const val = Number(e.target.value) || 0;
                         history[i] = { ...h, [h.payType === "month" ? "monthWage" : "dailyWage"]: val };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -701,7 +765,7 @@ function PersonEditor({
                       onChange={(s) => {
                         const history = [...(form.wageHistory || [])];
                         history[i] = { ...h, otRule: s };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -714,7 +778,7 @@ function PersonEditor({
                       onChange={(e) => {
                         const history = [...(form.wageHistory || [])];
                         history[i] = { ...h, mealAllowance: Number(e.target.value) || 0 };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -727,7 +791,7 @@ function PersonEditor({
                       onChange={(e) => {
                         const history = [...(form.wageHistory || [])];
                         history[i] = { ...h, remark: e.target.value };
-                        setForm((f) => ({ ...f, wageHistory: history }));
+                        set("wageHistory", history);
                       }}
                     />
                   </div>
@@ -737,7 +801,7 @@ function PersonEditor({
                     className="text-danger hover:bg-danger/10"
                     onClick={() => {
                       const history = (form.wageHistory || []).filter((_, idx) => idx !== i);
-                      setForm((f) => ({ ...f, wageHistory: history }));
+                      set("wageHistory", history);
                     }}
                   >
                     删除
@@ -747,18 +811,18 @@ function PersonEditor({
             </div>
           ) : null}
         </div>
-        {form.name ? (
+        {form.name && current ? (
           <div className="mt-6 grid gap-4 md:grid-cols-3">
             {/* 照片挂「档案当前姓名」：编辑时用原名，未保存改名不会导致照片挂到新名 */}
             <PhotoSlot key={`id-${refresh}`} name={creating ? form.name : person?.name || form.name} kind="id" onChanged={onChanged} />
             <PhotoSlot key={`bank-${refresh}`} name={creating ? form.name : person?.name || form.name} kind="bank" onChanged={onChanged} />
             <PhotoSlot key={`ic-${refresh}`} name={creating ? form.name : person?.name || form.name} kind="ic" onChanged={onChanged} />
           </div>
-        ) : (
+        ) : !form.name ? (
           <p className="mt-4 text-xs text-muted">
             先填姓名再上传。身份证格子正面、反面各一张小图，点小图可放大查看。也可直接拷到 NAS：data/photos/id，文件名「张三-身份证-正面.jpg」「张三-身份证-反面.jpg」。编辑老档案时照片挂在档案原姓名下，改名保存后请重传。改名会同步更新考勤、发放和报销人里的姓名。参保人员在「团体保险」中单独维护。
           </p>
-        )}
+        ) : null}
       </div>
     </div>
   );

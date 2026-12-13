@@ -7,6 +7,7 @@ import assert from "node:assert/strict";
 import { mkdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
+import * as XLSX from "xlsx";
 
 assert.ok(process.env.DATA_DIR && resolve(process.env.DATA_DIR).startsWith("/tmp/gongdi-expense-payout."), "仅允许专用临时数据目录");
 assert.ok(process.env.PLAYWRIGHT_CORE && process.env.E2E_CHROME, "请指定已有浏览器工具路径");
@@ -196,6 +197,60 @@ try {
     await page.getByRole("heading", { name: "报销单", exact: true }).waitFor();
     return ledger();
   }
+  // 旧册同日多笔触发编号排序。重复编号的另一笔藏在上年，当前年也不能选中它。
+  const legacyRows = [
+    expense("safe", "正常材料", 25),
+    expense("duplicate", "今年材料", 80),
+    expense(undefined, "缺号运费", 30),
+    expense("", "空号配件", 40),
+    expense("  ", "空格工具", 50),
+    expense("duplicate", "上年运费", 100, { year: 2025, date: "2025-11-19", period: "2025-11-19" }),
+  ];
+  const legacy = await load({ ...fixture, years: [2025, 2026], expenses: legacyRows });
+  const legacyWrites = ledgerWrites;
+  const expenseRow = (name) => page.getByRole("row").filter({ hasText: name });
+  const safeBox = page.getByRole("checkbox", { name: "选择 正常材料", exact: true });
+  for (const width of [1440, 375, 390]) {
+    await page.setViewportSize({ width, height: width === 375 ? 667 : 900 });
+    assert.equal(await expenseRow("上年运费").count(), 0, "当前年不应显示另一年的重号明细");
+    assert.ok(await page.getByText(/编号/).filter({ visible: true }).count(), "应提示编号异常");
+    for (const { name } of legacyRows.slice(1, -1)) {
+      const row = expenseRow(name);
+      assert.ok(await row.isVisible(), `${name} 仍应可查看`);
+      const box = row.getByRole("checkbox");
+      assert.ok(!(await box.count()) || await box.isDisabled(), `${name} 不可勾选`);
+    }
+    await expenseRow("今年材料").getByText("今年材料", { exact: true }).click();
+    assert.equal(await page.getByLabel("报销选择操作").count(), 0, "点重号行不得选中其他年份的记录");
+    await safeBox.check();
+    assert.ok(await page.getByRole("button", { name: "删除所选（1）", exact: true }).isVisible());
+    assert.ok(await page.getByRole("button", { name: "打印报销单（1）", exact: true }).isVisible());
+    await clearSelection();
+    await page.getByRole("checkbox", { name: "全选报销", exact: true }).check();
+    assert.ok(await safeBox.isChecked());
+    assert.ok(await buttonCount("办理所选", 1).isVisible(), "全选只能带入正常明细");
+    await clearSelection();
+    await buttonCount("全选待收款", 1).click();
+    assert.ok(await safeBox.isChecked());
+    assert.ok(await buttonCount("办理所选", 1).isVisible(), "全选待收款也要排除异常行");
+    await clearSelection();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth + 1), false, `${width}px 异常提示不得撑宽页面`);
+  }
+  const legacyExport = await ctx.request.get(await page.getByRole("link", { name: "导出全部报销", exact: true }).getAttribute("href"));
+  assert.equal(legacyExport.status(), 200);
+  const legacyBook = XLSX.read(await legacyExport.body(), { type: "buffer" });
+  const exportedRows = XLSX.utils.sheet_to_json(legacyBook.Sheets["报销单"], { range: 1, defval: "" });
+  const byName = ([a], [b]) => a.localeCompare(b);
+  assert.deepEqual(
+    exportedRows.map((e) => [e["项目名称"], Number(e["年份"]), e["金额"], e["记录编号（勿修改）"].trim()]).sort(byName),
+    legacyRows.map((e) => [e.name, e.year, e.amount, (e.id || "").trim()]).sort(byName),
+    "全部导出须逐笔保留两年费用，不能漏行、合并或自动补号",
+  );
+  assert.deepEqual(legacy.expenses, JSON.parse(JSON.stringify(legacyRows)), "读取旧册不能改号");
+  assert.equal(ledgerWrites, legacyWrites, "选择、查看和导出不能发起台账写入");
+  assert.deepEqual((await ledger()).expenses, legacy.expenses);
+  report.push({ scenario: "same-date-expenses-with-missing-or-cross-year-duplicate-ids-remain-viewable-and-exportable", passed: true });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   let before = await load();
   const register = page.getByRole("button", { name: /^登记收款/ });
   async function pickedIds() {
@@ -207,6 +262,13 @@ try {
     await page.setViewportSize({ width, height: width === 375 ? 667 : 900 });
     const check = (name) => page.getByRole("checkbox", { name: `选择 ${name}`, exact: true }).check();
     const search = page.getByRole("textbox", { name: "搜索报销", exact: true });
+    const claimantFilter = page.getByRole("combobox", { name: "报销人筛选" });
+    await claimantFilter.selectOption("报销乙");
+    await search.fill("新材料甲");
+    await page.getByRole("checkbox", { name: "选择 新材料甲", exact: true }).waitFor();
+    assert.equal(await claimantFilter.inputValue(), "__all__");
+    await search.fill("");
+    assert.equal(await claimantFilter.inputValue(), "__all__");
     await check("新材料甲"); await check("新运费乙");
     await details();
     await register.click();
@@ -577,6 +639,39 @@ try {
   await page.goto("about:blank");
   const newBook = (await authOp("createBook", { name: `合成报销批次隔离-${Date.now()}` })).bookId;
   await authOp("useBook", { id: baseBook }); await load();
+  const refuseSwitch = (route) => {
+    const req = route.request();
+    if (req.method() === "POST" && req.postDataJSON()?.op === "useBook")
+      return route.fulfill({ status: 503, json: { error: "合成报销切册失败" } });
+    return route.continue();
+  };
+  await page.route("**/api/auth", refuseSwitch);
+  const switcher = page.getByLabel("当前台账", { exact: true }).filter({ visible: true });
+  async function failedSwitch() {
+    const refused = page.waitForResponse((res) => res.url().endsWith("/api/auth") && res.status() === 503);
+    await switcher.selectOption(newBook, { force: true });
+    await refused;
+    await page.getByText("合成报销切册失败", { exact: true }).last().waitFor();
+    assert.equal((await (await ctx.request.get("/api/auth")).json()).bookId, baseBook);
+  }
+  await editDetail("新材料甲");
+  await amount.fill("67.89");
+  await failedSwitch();
+  assert.ok(await expenseEditor.isVisible(), "切册失败应保留费用编辑器");
+  assert.equal(await amount.inputValue(), "67.89");
+  await saveDetail(); await closeDetail();
+  await persisted((data) => data.expenses.find((row) => row.id === "n1").amount === 67.89);
+  await selectNames(["新材料甲", "新运费乙"]);
+  await fillAccount({ payee: "保留收款人" });
+  await failedSwitch();
+  assert.ok(await modal().isVisible(), "切册失败应保留批次和填写内容");
+  assert.deepEqual(await pickedIds(), ["n1", "n2"]);
+  assert.equal(await modal().getByLabel("收款人", { exact: true }).inputValue(), "保留收款人");
+  await save(false);
+  await persisted((data) => data.expenses.filter((row) => row.forWhom === "保留收款人" && row.payoutId).length === 2);
+  await page.unroute("**/api/auth", refuseSwitch);
+  report.push({ scenario: "failed-switch-preserves-expense-and-payout-drafts", passed: true });
+  await load();
   await selectNames(["新材料甲", "新运费乙"]); await fillAccount({ paid: true });
   await modal().getByLabel("选择收款凭证", { exact: true }).setInputFiles({ name: "合成切册回单.png", mimeType: "image/png", buffer: receipt });
   held = await holdDoc({ afterServer: true }); await save(true); await held.requested;
@@ -716,7 +811,7 @@ try {
 
   await page.setViewportSize({ width: 1440, height: 1000 }); before = await load();
   const username = `expense-readonly-${Date.now()}`;
-  await authOp("createUser", { username, password: "12345678", perms: "people.view expenses.view" });
+  await authOp("createUser", { username, password: "12345678", perms: "people.view expenses.view files.view" });
   const readonly = await browser.newContext({ baseURL, viewport: { width: 375, height: 900 } });
   assert.equal((await readonly.request.post("/api/auth", { data: { op: "login", username, password: "12345678" } })).status(), 200);
   const readPage = await readonly.newPage(); let readonlyWrites = 0;
@@ -740,8 +835,19 @@ try {
   assert.ok(await fileInput.count() === 0 || await fileInput.isDisabled(), "只读不能上传凭证");
   assert.equal(readonlyWrites, 0);
   assert.equal((await readonly.request.put("/api/ledger", { data: before })).status(), 403);
-  await readPage.screenshot({ path: `${out}/readonly-375.png` }); await readonly.close();
+  await readPage.screenshot({ path: `${out}/readonly-375.png` });
   report.push({ scenario: "readonly-can-view-whole-batch-but-cannot-write", passed: true });
+
+  await page.goto("/files", { waitUntil: "networkidle" });
+  await page.getByRole("row").filter({ hasText: "2026-03考勤表.jpg" }).first().waitFor();
+  await readPage.goto("/files", { waitUntil: "networkidle" });
+  await readPage.getByRole("row").filter({ hasText: "合成购买凭证-a1.png" }).first().waitFor();
+  assert.equal(await readPage.getByText("2026-03考勤表.jpg", { exact: true }).count(), 0);
+  assert.equal(await readPage.locator('option[value="attendance"],option[value="contract"],option[value="invoice"]').count(), 0);
+  assert.equal(await readPage.getByRole("button", { name: /替换|删除/ }).count(), 0);
+  assert.equal(readonlyWrites, 0);
+  await readonly.close();
+  report.push({ scenario: "files-only-lists-authorized-source-modules", passed: true });
 
   assert.deepEqual(halfBatches, [], "任何提交都不得发送半批关系或收款状态");
   assert.deepEqual(routeFailures, [], "路由回调不能有未处理的上传异常");

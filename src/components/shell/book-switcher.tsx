@@ -39,7 +39,7 @@ export function BookSwitcher({ compact }: { compact?: boolean }) {
   async function switchTo(id: string) {
     if (id === bookId) return;
     // 换台账会把内存里这本整本换掉：月表里没保存的改动要先问一句（F1 / A12，文案唯一在 lib/unsaved.ts）
-    if (!confirmLeaveUnsaved("切换到别的台账前，先把本月考勤保存一下")) return;
+    if (!confirmLeaveUnsaved("切换台账将关闭当前编辑页面")) return;
     const n = books.find((b) => b.id === id)?.name || id;
     // G1/G3：切册的整套顺序（flush → 作废在途拉取 → 清本机 → 拉新册）唯一实现在 `nas-sync.switchBook`，
     // 这里只负责界面（提示 + 广播台账名）；本机改动推不上去时 switchBook 会拦下并问用户。
@@ -117,7 +117,7 @@ export function BookSwitcher({ compact }: { compact?: boolean }) {
             onClick={async () => {
               if (!name.trim()) return;
               // 新建后本机这本会被空台账替换：同样先问一句（F1 / A12）
-              if (!confirmLeaveUnsaved("新建台账后，先把本月考勤保存一下")) return;
+              if (!confirmLeaveUnsaved("进入新台账将关闭当前编辑页面")) return;
               // G1/G3：新建的整套顺序（flush → createBook → 作废在途拉取 → 清本机 → 拉空册）
               // 唯一实现在 `nas-sync.createBookAndEnter`。服务端 400（自建数量上限）的文案原样显示。
               const r = await createBookAndEnter(name.trim(), { action: "新建台账" });

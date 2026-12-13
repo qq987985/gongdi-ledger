@@ -26,13 +26,14 @@ export function YearSwitcher({ compact }: { compact?: boolean }) {
    */
   function goYear(y: number) {
     if (y === year) return;
-    if (!confirmLeaveUnsaved("换年份后这张月表会重新填")) return;
+    if (!confirmLeaveUnsaved("即将切换年度")) return;
     setYear(y);
   }
   function addNext() {
     // 只读账号不该出现「新增年度」：服务端 /api/year 要 settings.year，
     // 本机改了也只留在本机（A 组报告 30b）
     if (blockedWrite("settings.year", permLabel("settings.year"))) return;
+    if (!confirmLeaveUnsaved("即将进入新增年度")) return;
     const created = addYear(upcoming);
     toast.success(`${created} 年已展开`);
   }
