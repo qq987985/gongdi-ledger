@@ -1,1 +1,0 @@
-import{A as e,Un as t,_n as n,qn as r,z as i}from"./index-DyyDUYfT.js";var a=r(t(),1);function o(t){return(0,a.useSyncExternalStore)(i,e,()=>null)===null?void 0:n(t)}export{o as t};

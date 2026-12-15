@@ -9,6 +9,7 @@ import { WinUpdate } from "~/components/shell/win-update";
 import { VersionLog } from "~/components/shell/version-log";
 import { UiStyleCard } from "~/components/settings/ui-style-card";
 import { PasswordCard } from "~/components/settings/password-card";
+import { SelfServiceCard } from "~/components/settings/self-service-card";
 import { MembersCard } from "~/components/settings/members-card";
 import { AccountsCard } from "~/components/settings/accounts-card";
 import { BatchRules } from "~/components/settings/batch-rules";
@@ -66,6 +67,7 @@ function SettingsPage() {
         <UiStyleCard />
         <MembersCard />
         <PasswordCard />
+        {isAdmin && nasEnabled() && <SelfServiceCard />}
         <Can perm="settings.year">
           <section className="rounded-xl border border-line bg-surface p-5">
           <h2 className="font-semibold">已展开的年度</h2>

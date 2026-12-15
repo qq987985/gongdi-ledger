@@ -1,5 +1,5 @@
 /**
- * 更新执行与后台任务编排：Docker / Windows 两条应用路径、任务单飞状态机、同源校验。
+ * 更新执行与后台任务编排：Docker / Windows 两条应用路径、任务单飞状态机。
  * 从 update.server.ts 原样搬出，行为不变。
  */
 import { join, resolve } from "node:path";
@@ -306,28 +306,6 @@ export interface UpdateJobState {
   step: string;
   /** 本次拉到的镜像里的版本号（用来解释「更新后版本没变」这类问题） */
   imageVersion: string;
-}
-
-/**
- * 同源校验：请求带 Origin/Referer 且与本站不同源时拒绝（防跨站触发更新）。
- * 兼容反向代理：反代常把 Host 改写成内网地址，真正的对外域名在 X-Forwarded-Host 里，
- * 只比 Host 会把「反代 + 域名访问」的合法更新请求误判成 403（来源不一致）。
- */
-export function checkSameOrigin(headers: { get(name: string): string | null }): boolean {
-  const origin = headers.get("origin") || headers.get("referer");
-  if (!origin) return true; // 非浏览器上下文（脚本）时依赖登录态
-  let host: string;
-  try {
-    host = new URL(origin).host.toLowerCase();
-  } catch {
-    return false;
-  }
-  const candidates = [headers.get("host"), headers.get("x-forwarded-host")]
-    .filter((h): h is string => Boolean(h))
-    .flatMap((h) => h.split(","))
-    .map((h) => h.trim().toLowerCase())
-    .filter(Boolean);
-  return candidates.includes(host);
 }
 
 let updateJobState: UpdateJobState = { running: false, startedAt: 0, doneAt: 0, ok: false, error: "", step: "", imageVersion: "" };

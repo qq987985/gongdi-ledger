@@ -1,4 +1,4 @@
-import { daysInMonth, parseDateYmd, ymKey, ymd } from "./dates";
+import { daysInMonth, isValidYear, parseDateYmd, ymKey, ymd } from "./dates";
 import { inBucket } from "./buckets";
 import { isPaid, isPaidSelf, nameKey, ownerKey, receiverOf } from "./payments-stats";
 import { getWageAt, monthPay, round2, type MonthPayResult } from "./wage";
@@ -129,6 +129,29 @@ function hasAttendanceRecord(row: AttendanceRow): boolean {
     allowance: numOr(row.allowance), deduction: numOr(row.deduction), remark: row.remark,
   };
   return hasContent(normalized) || normalized.days < 0 || normalized.otHours < 0;
+}
+
+/** 自助查询只汇总工时，不加载工资标准，不带出备注或原始记录。调用方先核实姓名唯一。 */
+export function workerAttendance(name: string, attendance: AttendanceRow[]) {
+  const groups = new Map<number, AttendanceRow[]>();
+  for (const row of attendance) {
+    if (nameKey(row.name) !== name || !isValidYear(row.year) || !Number.isInteger(row.month) ||
+        row.month < 1 || row.month > 12 || !hasAttendanceRecord(row)) continue;
+    const key = ymKey(row.year, row.month);
+    const rows = groups.get(key) ?? [];
+    rows.push(row);
+    groups.set(key, rows);
+  }
+  const months = Array.from(groups.values(), (rows) => ({
+    year: rows[0].year, month: rows[0].month,
+    days: sumQuantity(rows.map((row) => numOr(row.days))),
+    otHours: sumQuantity(rows.map((row) => numOr(row.otHours))),
+  })).sort((a, b) => b.year - a.year || b.month - a.month);
+  return {
+    months,
+    days: sumQuantity(months.map((row) => row.days)),
+    otHours: sumQuantity(months.map((row) => row.otHours)),
+  };
 }
 
 /** 屏幕与工资条共用结果；同月重复行逐行 monthPay 后累加，与 personMonths 一致。 */

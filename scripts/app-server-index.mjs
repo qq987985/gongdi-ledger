@@ -199,10 +199,10 @@ process.on("unhandledRejection", (reason) =>
 );
 
 /** 读请求体；超过上限立刻拒绝（伪造的超大 content-length 也不会再把连接挂住） */
-function requestBody(req) {
+function requestBody(req, limit) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers["content-length"] || 0);
-    if (declared > MAX_BODY_BYTES) {
+    if (declared > limit) {
       // 这里**不能** req.destroy()：那会把还没发出去的 413 响应一起掐掉（客户端只看到"无响应"）
       const e = new Error("请求体太大");
       e.tooLarge = true;
@@ -216,7 +216,7 @@ function requestBody(req) {
       // 直到 res.finish 后 req.destroy() 才停（拒绝后 chunks 不再接收，但仍受 TCP 背压）
       if (rejected) return;
       size += c.length;
-      if (size > MAX_BODY_BYTES) {
+      if (size > limit) {
         rejected = true;
         const e = new Error("请求体太大");
         e.tooLarge = true;
@@ -242,14 +242,17 @@ const server = createServer(async (req, res) => {
     }
     let body = null;
     if (req.method !== "GET" && req.method !== "HEAD") {
+      const lookup = /^\/(?:ic|kq|api\/self-service)\/?$/i.test(url.pathname);
+      const limit = lookup ? Math.min(MAX_BODY_BYTES, 1024) : MAX_BODY_BYTES;
       try {
-        body = await requestBody(req);
+        body = await requestBody(req, limit);
       } catch (e) {
         const tooLarge = Boolean(e && e.tooLarge);
         logLine("warn", "请求体被拒", { path: safePath(req.url), tooLarge, error: String((e && e.message) || e) });
         res.statusCode = tooLarge ? 413 : 400;
         res.setHeader("content-type", "application/json; charset=utf-8");
-        res.end(JSON.stringify({ error: tooLarge ? "请求体太大（上限 52MB）" : "读取请求体失败" }));
+        const bound = limit < 1024 * 1024 ? limit + " 字节" : limit / (1024 * 1024) + "MB";
+        res.end(JSON.stringify({ error: tooLarge ? "请求体太大（上限 " + bound + "）" : "读取请求体失败" }));
         // 响应发完之后再断开：客户端可能还在灌数据，但先把 413 送出去
         res.on("finish", () => {
           try {

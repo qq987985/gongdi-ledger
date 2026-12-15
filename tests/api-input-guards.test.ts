@@ -152,6 +152,7 @@ const WRITE_CALLS = [
   "adoptLegacyAssets",
   "pruneLocalImages",
   "startUpdateJob",
+  "writeLookupSettings",
 ];
 
 const API_FILES = [
@@ -163,6 +164,7 @@ const API_FILES = [
   "src/routes/api/ledger.ts",
   "src/routes/api/photo-adopt.ts",
   "src/routes/api/photo.ts",
+  "src/routes/api/self-service.ts",
   "src/routes/api/update.ts",
   "src/routes/api/year.ts",
 ];
@@ -254,7 +256,7 @@ test("守卫：写接口清单非空（守卫本身不能因为解析失败而�
     "现有 12 个以上（各接口的 PUT/DELETE）",
   );
   const where = mutating.map((h) => `${h.file.replace("src/routes/api/", "")} ${h.method}`);
-  for (const expect of ["photo.ts PUT", "photo.ts DELETE", "doc.ts PUT", "doc.ts DELETE", "ledger.ts PUT", "year.ts POST", "audit.ts PUT", "audit.ts DELETE"]) {
+  for (const expect of ["self-service.ts PUT", "photo.ts PUT", "photo.ts DELETE", "doc.ts PUT", "doc.ts DELETE", "ledger.ts PUT", "year.ts POST", "audit.ts PUT", "audit.ts DELETE"]) {
     assert.equal(where.includes(expect), true, `少了解析到的写接口：${expect}（现有：${where.join("、")}）`);
   }
 });

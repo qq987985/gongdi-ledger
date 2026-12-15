@@ -19,5 +19,6 @@ export {
 } from "./update/docker";
 export type { LocalImage } from "./update/docker";
 export { UPDATER_SCRIPT } from "./update/updater-script";
-export { applyUpdate, checkSameOrigin, updateJobStatus, startUpdateJob } from "./update/apply";
+export { checkSameOrigin } from "./same-origin";
+export { applyUpdate, updateJobStatus, startUpdateJob } from "./update/apply";
 export type { UpdateJobState } from "./update/apply";

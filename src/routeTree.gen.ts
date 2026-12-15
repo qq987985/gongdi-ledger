@@ -16,8 +16,10 @@ import { Route as ContractsRouteImport } from './routes/contracts'
 import { Route as ExpensesRouteImport } from './routes/expenses'
 import { Route as ExportRouteImport } from './routes/export'
 import { Route as FilesRouteImport } from './routes/files'
+import { Route as IcRouteImport } from './routes/ic'
 import { Route as ImportRouteImport } from './routes/import'
 import { Route as InsuranceRouteImport } from './routes/insurance'
+import { Route as KqRouteImport } from './routes/kq'
 import { Route as PaymentsRouteImport } from './routes/payments'
 import { Route as PeopleRouteImport } from './routes/people'
 import { Route as PhotosRouteImport } from './routes/photos'
@@ -35,6 +37,7 @@ import { Route as ApiPhotoAdoptRouteImport } from './routes/api/photo-adopt'
 import { Route as ApiPhotoFileRouteImport } from './routes/api/photo-file'
 import { Route as ApiPhotoFlagsRouteImport } from './routes/api/photo-flags'
 import { Route as ApiPhotoScanRouteImport } from './routes/api/photo-scan'
+import { Route as ApiSelfServiceRouteImport } from './routes/api/self-service'
 import { Route as ApiUpdateRouteImport } from './routes/api/update'
 import { Route as ApiUpdateLogRouteImport } from './routes/api/update-log'
 import { Route as ApiVersionRouteImport } from './routes/api/version'
@@ -76,6 +79,11 @@ const FilesRoute = FilesRouteImport.update({
   path: '/files',
   getParentRoute: () => rootRouteImport,
 } as any)
+const IcRoute = IcRouteImport.update({
+  id: '/ic',
+  path: '/ic',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ImportRoute = ImportRouteImport.update({
   id: '/import',
   path: '/import',
@@ -84,6 +92,11 @@ const ImportRoute = ImportRouteImport.update({
 const InsuranceRoute = InsuranceRouteImport.update({
   id: '/insurance',
   path: '/insurance',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const KqRoute = KqRouteImport.update({
+  id: '/kq',
+  path: '/kq',
   getParentRoute: () => rootRouteImport,
 } as any)
 const PaymentsRoute = PaymentsRouteImport.update({
@@ -171,6 +184,11 @@ const ApiPhotoScanRoute = ApiPhotoScanRouteImport.update({
   path: '/api/photo-scan',
   getParentRoute: () => rootRouteImport,
 } as any)
+const ApiSelfServiceRoute = ApiSelfServiceRouteImport.update({
+  id: '/api/self-service',
+  path: '/api/self-service',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const ApiUpdateRoute = ApiUpdateRouteImport.update({
   id: '/api/update',
   path: '/api/update',
@@ -205,8 +223,10 @@ export interface FileRoutesByFullPath {
   '/expenses': typeof ExpensesRoute
   '/export': typeof ExportRoute
   '/files': typeof FilesRoute
+  '/ic': typeof IcRoute
   '/import': typeof ImportRoute
   '/insurance': typeof InsuranceRoute
+  '/kq': typeof KqRoute
   '/payments': typeof PaymentsRoute
   '/people': typeof PeopleRoute
   '/photos': typeof PhotosRoute
@@ -224,6 +244,7 @@ export interface FileRoutesByFullPath {
   '/api/photo-file': typeof ApiPhotoFileRoute
   '/api/photo-flags': typeof ApiPhotoFlagsRoute
   '/api/photo-scan': typeof ApiPhotoScanRoute
+  '/api/self-service': typeof ApiSelfServiceRoute
   '/api/update': typeof ApiUpdateRoute
   '/api/update-log': typeof ApiUpdateLogRoute
   '/api/version': typeof ApiVersionRoute
@@ -238,8 +259,10 @@ export interface FileRoutesByTo {
   '/expenses': typeof ExpensesRoute
   '/export': typeof ExportRoute
   '/files': typeof FilesRoute
+  '/ic': typeof IcRoute
   '/import': typeof ImportRoute
   '/insurance': typeof InsuranceRoute
+  '/kq': typeof KqRoute
   '/payments': typeof PaymentsRoute
   '/people': typeof PeopleRoute
   '/photos': typeof PhotosRoute
@@ -257,6 +280,7 @@ export interface FileRoutesByTo {
   '/api/photo-file': typeof ApiPhotoFileRoute
   '/api/photo-flags': typeof ApiPhotoFlagsRoute
   '/api/photo-scan': typeof ApiPhotoScanRoute
+  '/api/self-service': typeof ApiSelfServiceRoute
   '/api/update': typeof ApiUpdateRoute
   '/api/update-log': typeof ApiUpdateLogRoute
   '/api/version': typeof ApiVersionRoute
@@ -272,8 +296,10 @@ export interface FileRoutesById {
   '/expenses': typeof ExpensesRoute
   '/export': typeof ExportRoute
   '/files': typeof FilesRoute
+  '/ic': typeof IcRoute
   '/import': typeof ImportRoute
   '/insurance': typeof InsuranceRoute
+  '/kq': typeof KqRoute
   '/payments': typeof PaymentsRoute
   '/people': typeof PeopleRoute
   '/photos': typeof PhotosRoute
@@ -291,6 +317,7 @@ export interface FileRoutesById {
   '/api/photo-file': typeof ApiPhotoFileRoute
   '/api/photo-flags': typeof ApiPhotoFlagsRoute
   '/api/photo-scan': typeof ApiPhotoScanRoute
+  '/api/self-service': typeof ApiSelfServiceRoute
   '/api/update': typeof ApiUpdateRoute
   '/api/update-log': typeof ApiUpdateLogRoute
   '/api/version': typeof ApiVersionRoute
@@ -307,8 +334,10 @@ export interface FileRouteTypes {
     | '/expenses'
     | '/export'
     | '/files'
+    | '/ic'
     | '/import'
     | '/insurance'
+    | '/kq'
     | '/payments'
     | '/people'
     | '/photos'
@@ -326,6 +355,7 @@ export interface FileRouteTypes {
     | '/api/photo-file'
     | '/api/photo-flags'
     | '/api/photo-scan'
+    | '/api/self-service'
     | '/api/update'
     | '/api/update-log'
     | '/api/version'
@@ -340,8 +370,10 @@ export interface FileRouteTypes {
     | '/expenses'
     | '/export'
     | '/files'
+    | '/ic'
     | '/import'
     | '/insurance'
+    | '/kq'
     | '/payments'
     | '/people'
     | '/photos'
@@ -359,6 +391,7 @@ export interface FileRouteTypes {
     | '/api/photo-file'
     | '/api/photo-flags'
     | '/api/photo-scan'
+    | '/api/self-service'
     | '/api/update'
     | '/api/update-log'
     | '/api/version'
@@ -373,8 +406,10 @@ export interface FileRouteTypes {
     | '/expenses'
     | '/export'
     | '/files'
+    | '/ic'
     | '/import'
     | '/insurance'
+    | '/kq'
     | '/payments'
     | '/people'
     | '/photos'
@@ -392,6 +427,7 @@ export interface FileRouteTypes {
     | '/api/photo-file'
     | '/api/photo-flags'
     | '/api/photo-scan'
+    | '/api/self-service'
     | '/api/update'
     | '/api/update-log'
     | '/api/version'
@@ -407,8 +443,10 @@ export interface RootRouteChildren {
   ExpensesRoute: typeof ExpensesRoute
   ExportRoute: typeof ExportRoute
   FilesRoute: typeof FilesRoute
+  IcRoute: typeof IcRoute
   ImportRoute: typeof ImportRoute
   InsuranceRoute: typeof InsuranceRoute
+  KqRoute: typeof KqRoute
   PaymentsRoute: typeof PaymentsRoute
   PeopleRoute: typeof PeopleRoute
   PhotosRoute: typeof PhotosRoute
@@ -426,6 +464,7 @@ export interface RootRouteChildren {
   ApiPhotoFileRoute: typeof ApiPhotoFileRoute
   ApiPhotoFlagsRoute: typeof ApiPhotoFlagsRoute
   ApiPhotoScanRoute: typeof ApiPhotoScanRoute
+  ApiSelfServiceRoute: typeof ApiSelfServiceRoute
   ApiUpdateRoute: typeof ApiUpdateRoute
   ApiUpdateLogRoute: typeof ApiUpdateLogRoute
   ApiVersionRoute: typeof ApiVersionRoute
@@ -484,6 +523,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof FilesRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/ic': {
+      id: '/ic'
+      path: '/ic'
+      fullPath: '/ic'
+      preLoaderRoute: typeof IcRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/import': {
       id: '/import'
       path: '/import'
@@ -496,6 +542,13 @@ declare module '@tanstack/react-router' {
       path: '/insurance'
       fullPath: '/insurance'
       preLoaderRoute: typeof InsuranceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/kq': {
+      id: '/kq'
+      path: '/kq'
+      fullPath: '/kq'
+      preLoaderRoute: typeof KqRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/payments': {
@@ -617,6 +670,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof ApiPhotoScanRouteImport
       parentRoute: typeof rootRouteImport
     }
+    '/api/self-service': {
+      id: '/api/self-service'
+      path: '/api/self-service'
+      fullPath: '/api/self-service'
+      preLoaderRoute: typeof ApiSelfServiceRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/api/update': {
       id: '/api/update'
       path: '/api/update'
@@ -663,8 +723,10 @@ const rootRouteChildren: RootRouteChildren = {
   ExpensesRoute: ExpensesRoute,
   ExportRoute: ExportRoute,
   FilesRoute: FilesRoute,
+  IcRoute: IcRoute,
   ImportRoute: ImportRoute,
   InsuranceRoute: InsuranceRoute,
+  KqRoute: KqRoute,
   PaymentsRoute: PaymentsRoute,
   PeopleRoute: PeopleRoute,
   PhotosRoute: PhotosRoute,
@@ -682,6 +744,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiPhotoFileRoute: ApiPhotoFileRoute,
   ApiPhotoFlagsRoute: ApiPhotoFlagsRoute,
   ApiPhotoScanRoute: ApiPhotoScanRoute,
+  ApiSelfServiceRoute: ApiSelfServiceRoute,
   ApiUpdateRoute: ApiUpdateRoute,
   ApiUpdateLogRoute: ApiUpdateLogRoute,
   ApiVersionRoute: ApiVersionRoute,

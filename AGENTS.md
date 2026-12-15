@@ -25,6 +25,7 @@
   现例：`src/routes/api/auth.ts`、`src/routes/api/images.ts`、`src/routes/api/update.ts`。
   初始化/登录使用独立门禁；见 `tests/api-input-guards.test.ts`、`tests/auth-before-body.test.ts`。
 - 全量 GET 至少 people.view，PUT 需 ledger.manage；前端 Can/Need/blockedWrite/blockedImport 不代替服务端权限。
+- 手机查询按规范 §5.4 独立授权。两个入口默认关闭，均按姓名与身份证后四位核对，仅查管理员绑定的一册和已授权身份。重名或换人拒绝。考勤只回工时，证件只读本册 IC 卡、身份证正反面，不回落旧目录。
 - 文件临时写+rename，新文件就位后更新指针和清旧；坏台账/账户不当空数据覆盖。CAS和账户/审计读改写均串行，当前只支持单写进程。
 - 影像新写入本台账目录；公共旧目录只兼容读。服务器失败或模式未知不回落无台账维度的本地影像；明确本地模式保留原存储。
 - 自动保存只走 pushNasLedger 队列；GET/PUT 修订号同源 ledgerRevisionValue，空册用空串哨兵。

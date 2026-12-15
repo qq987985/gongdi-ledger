@@ -5,7 +5,7 @@
  */
 import { existsSync } from "node:fs";
 import { extname, join, sep } from "node:path";
-import { copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { logServer } from "./log.server";
 // 影像层**不 import 台账存储**（§12.2）：这个类型在叶子 `./types` 里定义。
 // 要台账内容时由调用方传入（`adoptLegacyAssets(led)`），不是反向依赖 nas-fs.server（G2 / 评审 A2）。
@@ -14,6 +14,7 @@ import {
   atomicWriteFile,
   bookAssetsRoot,
   bookRoot,
+  currentBookId,
   dataDir,
   DOC_CN,
   ensureDirs,
@@ -280,6 +281,47 @@ export async function findPhotoPath(name: string, kind: string): Promise<PhotoHi
     dir: hit.dir,
     mime: MIME[ext] || "image/jpeg",
   };
+}
+
+/** 对外查询只认本册专属目录和完整文件名。公共目录、模糊前缀、多份候选均不回落。 */
+export async function readBookCredentials(name: string, names: string[]) {
+  const key = compactName(name);
+  if (!persistOn() || !key || safeName(name) !== name || names.filter((n) => compactName(n) === key).length !== 1)
+    return null;
+  const root = await realpath(photosRoot());
+  const byName = new Set(names.map(compactName));
+  async function get(kind: "ic" | "id" | "idBack") {
+    const dir = kindDir(kind);
+    if (!existsSync(dir) || await realpath(dir) !== join(root, currentBookId(), kindFolder(kind))) return null;
+    const labels = kind === "ic" ? ["", "ic卡", "ic", "工卡"]
+      : kind === "id" ? ["", "身份证", "身份证正面", "身份证人像面"]
+      : ["身份证反面", "身份证背面"];
+    const files = (await readdir(dir, { withFileTypes: true })).filter((entry) => {
+      const ext = extname(entry.name).toLowerCase();
+      if (!entry.isFile() || !PHOTO_EXT.has(ext)) return false;
+      const base = compactName(entry.name.slice(0, -ext.length));
+      if (!labels.some((label) => base === key + label)) return false;
+      // 同一文件也能匹配另一个人的姓名或姓名加标签时，无法确定归属。
+      const all = kind === "ic" ? labels : ["", "身份证", "身份证正面", "身份证人像面", "身份证反面", "身份证背面"];
+      return !all.some((suffix) => {
+        const owner = base.slice(0, base.length - suffix.length);
+        return base.endsWith(suffix) && owner !== key && byName.has(owner);
+      });
+    });
+    if (files.length !== 1) return null;
+    const file = files[0].name;
+    const path = join(dir, file);
+    const handle = await open(path, "r");
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > 10 * 1024 * 1024 || !info.size) return null;
+      const bytes = await handle.readFile();
+      return `data:${MIME[extname(file).toLowerCase()]};base64,${bytes.toString("base64")}`;
+    } finally {
+      await handle.close();
+    }
+  }
+  return { ic: await get("ic"), id: await get("id"), idBack: await get("idBack") };
 }
 
 async function findPhotoHit(name: string, kind: string): Promise<{ dir: string; file: string } | null> {
